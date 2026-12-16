@@ -1,0 +1,47 @@
+name: Technique proposal
+description: Propose a technique from the literature that fits MISSION.md
+title: "Proposal: "
+labels: ["proposal"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Read `MISSION.md` first. A proposal is implemented only after a maintainer adds the label `agent-ready`.
+  - type: input
+    id: paper
+    attributes:
+      label: Paper
+      description: Title, authors, venue/year and a link (arXiv ID if there is one).
+    validations:
+      required: true
+  - type: textarea
+    id: technique
+    attributes:
+      label: Technique
+      description: What the technique is, in a few sentences.
+    validations:
+      required: true
+  - type: textarea
+    id: fit
+    attributes:
+      label: Why it fits the mission
+      description: Which in-scope item of MISSION.md it serves. For a layer, why the log-determinant is constant (or how to constrain it so that it is). For an application or diagnostic, what the constant determinant or the radial base buys there.
+    validations:
+      required: true
+  - type: textarea
+    id: value
+    attributes:
+      label: What it adds
+      description: What the library cannot do yet without it, compared with the existing layers and bases. Piecewise affine? Which applications profit (anomaly detection, verification, quality of fit, others)?
+    validations:
+      required: true
+  - type: textarea
+    id: sketch
+    attributes:
+      label: Implementation sketch
+      description: Module, class names, parameters, rough cost.
+  - type: textarea
+    id: tests
+    attributes:
+      label: Test plan
+      description: How to check it (check_bijection, constant log-det, comparison with the paper).
