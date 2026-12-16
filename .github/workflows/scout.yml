@@ -17,6 +17,10 @@ on:
       weeks:
         description: "How many weeks back to search"
         default: "4"
+      debug:
+        description: "Show the agent's full transcript in the log (public!)"
+        type: boolean
+        default: false
 
 concurrency:
   group: scout
@@ -42,6 +46,7 @@ jobs:
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ github.token }}
+          show_full_output: ${{ inputs.debug == true }}
           settings: '{"env": {"GH_TOKEN": "${{ github.token }}"}}'
           claude_args: |
             --model claude-sonnet-5-5
