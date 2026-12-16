@@ -91,6 +91,11 @@ exclude = ["__pycache__", "*.py[cod]"]
 [tool.uv]
 # Install the dev group by default with `uv sync`.
 default-groups = ["dev"]
+# Resolve the lock file for Python >= 3.11.5 only: every soupsieve release that
+# fixes its security advisories (>= 3.0.2; pulled in by furo via the docs extra)
+# requires 3.11.5, so a lock that also covers 3.11.0-3.11.4 keeps the vulnerable
+# soupsieve 2.10 for that range. The package itself still supports Python >= 3.11.
+environments = ["python_full_version >= '3.11.5' and sys_platform != 'emscripten'"]
 
 # ---------------------------------------------------------------------------
 # Tests
