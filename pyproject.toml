@@ -35,7 +35,9 @@ dependencies = [
 
 [project.optional-dependencies]
 # Pre-v1 pyro-based API: cjd_flows.flows / transforms / distributions.
-legacy = ["pyro-ppl>=1.9"]
+# torch 2.16 removed torch.jit.script, which pyro-ppl 1.9.2 calls on import;
+# lift the cap once a pyro release supports torch 2.16.
+legacy = ["pyro-ppl>=1.9", "torch<2.16"]
 onnx = ["onnx>=1.16", "onnxscript>=0.1", "onnxruntime>=1.17"]
 eval = ["scipy>=1.11", "scikit-learn>=1.4", "matplotlib>=3.8"]
 vision = ["torchvision>=0.17"]

@@ -248,6 +248,7 @@ eval = [
 ]
 legacy = [
     { name = "pyro-ppl" },
+    { name = "torch" },
 ]
 onnx = [
     { name = "onnx" },
@@ -288,6 +289,7 @@ requires-dist = [
     { name = "sphinx-autodoc-typehints", marker = "extra == 'docs'" },
     { name = "sphinx-copybutton", marker = "extra == 'docs'" },
     { name = "torch", specifier = ">=2.2" },
+    { name = "torch", marker = "extra == 'legacy'", specifier = "<2.16" },
     { name = "torchvision", marker = "extra == 'vision'", specifier = ">=0.17" },
 ]
 provides-extras = ["legacy", "onnx", "eval", "vision", "tabular", "docs"]

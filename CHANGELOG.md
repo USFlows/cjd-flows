@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- The `legacy` extra now caps `torch<2.16`. torch 2.16 removed
+  `torch.jit.script`, which pyro-ppl 1.9.2 calls on import, so
+  `import cjd_flows.flows` failed with an `AttributeError`. The core is not
+  affected.
+
 ## [1.0.0] - 2026-11-22
 
 A new, pyro-free core. The constant Jacobian determinant is now part of the
