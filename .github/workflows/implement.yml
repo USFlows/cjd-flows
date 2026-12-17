@@ -54,7 +54,9 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
-          enable-cache: true
+          # No cache: the agent could poison it before the post-job upload, and
+          # issue-triggered runs write to the cache scope of the default branch.
+          enable-cache: false
 
       - name: Install (core dependencies, CPU torch)
         run: |
