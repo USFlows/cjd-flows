@@ -22,6 +22,11 @@ body:
     validations:
       required: true
   - type: textarea
+    id: claims
+    attributes:
+      label: Verified claims
+      description: The claims from the paper the proposal relies on (main theorem or guarantee with its assumptions, definitions), each with where it is stated (section, theorem, equation). Say if only the abstract was read.
+  - type: textarea
     id: fit
     attributes:
       label: Why it fits the mission

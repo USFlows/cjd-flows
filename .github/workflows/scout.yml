@@ -72,13 +72,23 @@ jobs:
                implements. Check duplicates against all existing issues, open and closed:
                `gh issue list --state all --label proposal --limit 200` and a search by
                arXiv ID or title with `gh issue list --state all --search "<id or title>"`.
-            4. File at most ${{ inputs.max_issues || '3' }} new issues, the most valuable first, with
+            4. For every candidate you intend to file, read the paper itself, not only the
+               abstract: try https://arxiv.org/html/<id> first, then the PDF. Verify the
+               claims the proposal relies on: the exact statement of the main theorem or
+               guarantee and its assumptions (e.g. marginal vs. conditional, asymptotic vs.
+               finite-sample), the definitions you reuse, and whether the log-determinant
+               is really constant in their construction. Note where each claim is stated
+               (section, theorem or equation number). If you cannot access more than the
+               abstract, file the proposal only if it stands on the abstract alone, and
+               say so explicitly.
+            5. File at most ${{ inputs.max_issues || '3' }} new issues, the most valuable first, with
                `gh issue create --label proposal --title "Proposal: <technique>" --body-file -`
                (body on stdin). Use the sections of .github/ISSUE_TEMPLATE/proposal.yml as
-               headings: Paper, Technique, Why it fits the mission, What it adds,
-               Implementation sketch, Test plan. Argue concretely why the log-determinant is
-               constant. Cite the paper with a link. Follow the attribution rules in MISSION.md.
-            5. If nothing qualifies, file nothing. Quality beats quantity; a wrong proposal
+               headings: Paper, Technique, Verified claims, Why it fits the mission, What it
+               adds, Implementation sketch, Test plan. Argue concretely why the
+               log-determinant is constant. Cite the paper with a link. Follow the
+               attribution rules in MISSION.md.
+            6. If nothing qualifies, file nothing. Quality beats quantity; a wrong proposal
                costs the maintainer time.
 
             Finish with a short summary of what you searched, what you filed and what you
