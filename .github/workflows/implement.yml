@@ -66,14 +66,23 @@ jobs:
 
       - name: Collect the approved proposal
         # Only the issue body and comments by maintainers/collaborators reach
-        # the agent; comments by anyone else are dropped.
+        # the agent; comments by anyone else are dropped. For label-triggered
+        # runs, title and body come from the labeling event, so edits made after
+        # the approval are ignored. A manual dispatch (by a maintainer) uses the
+        # current text.
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_TITLE: ${{ github.event.issue.title }}
+          EVENT_BODY: ${{ github.event.issue.body }}
         run: |
           gh issue view "$ISSUE" --json number,title,body,labels,comments > "$RUNNER_TEMP/issue.json"
           python3 - "$RUNNER_TEMP/issue.json" "$RUNNER_TEMP/task.md" <<'EOF'
-          import json, sys
+          import json, os, sys
           issue = json.load(open(sys.argv[1]))
+          if os.environ["EVENT_NAME"] == "issues":
+              issue["title"] = os.environ["EVENT_TITLE"]
+              issue["body"] = os.environ["EVENT_BODY"]
           labels = {label["name"] for label in issue["labels"]}
           if "agent-ready" not in labels:
               sys.exit(f"issue #{issue['number']} does not carry the label agent-ready")
