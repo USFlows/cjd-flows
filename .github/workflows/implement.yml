@@ -100,6 +100,9 @@ jobs:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ github.token }}
           show_full_output: ${{ inputs.debug == true }}
+          # Blank the Actions runtime credentials for the agent's processes, so
+          # it cannot write cache entries or artifacts on its own.
+          settings: '{"env": {"ACTIONS_RUNTIME_TOKEN": "", "ACTIONS_CACHE_URL": "", "ACTIONS_RESULTS_URL": "", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "", "ACTIONS_ID_TOKEN_REQUEST_URL": ""}}'
           claude_args: |
             --model ${{ inputs.model || 'claude-sonnet-5-5' }}
             --max-turns 200
