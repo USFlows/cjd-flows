@@ -234,3 +234,48 @@ def test_residual_variant():
     # volume is unaffected by the shift
     plain = ConformalRegion(flow, alpha=0.1).fit(yc - predictor(xc))
     assert reg.log_volume().item() == pytest.approx(plain.log_volume().item())
+
+
+# ------------------------------------------------------------ review fixes
+def test_pvalue_does_not_narrow_test_scores():
+    cal = torch.tensor([1, 2, 2, 3])  # integer calibration scores
+    p = conformal_pvalue(cal, torch.tensor([2.5]))
+    assert p.item() == pytest.approx(2.0 / 5.0)
+
+
+def test_module_predictor_is_scored_in_eval_mode():
+    torch.manual_seed(7)
+    flow = _flow(2.0)
+    predictor = torch.nn.Sequential(torch.nn.Linear(2, D), torch.nn.BatchNorm1d(D), torch.nn.Dropout(0.5)).double()
+    predictor.train()
+    with torch.no_grad():  # non-trivial running statistics
+        predictor[1].running_mean.fill_(0.3)
+        predictor[1].running_var.fill_(2.0)
+    stats = predictor[1].running_mean.clone()
+    x = torch.randn(64, 2, dtype=torch.float64)
+    y = torch.randn(64, D, dtype=torch.float64)
+    reg = ConformalRegion(flow, alpha=0.1, predictor=predictor).fit(y, x_cal=x)
+    # the score of a point does not depend on the batch it is evaluated in
+    full = reg.score(y, x=x)
+    single = torch.cat([reg.score(y[i : i + 1], x=x[i : i + 1]) for i in range(8)])
+    assert torch.allclose(full[:8], single)
+    assert torch.equal(reg.score(y, x=x), full)  # no dropout randomness
+    assert predictor.training  # mode restored
+    assert torch.equal(predictor[1].running_mean, stats)  # running statistics untouched
+
+
+def test_sample_runs_in_eval_mode():
+    flow = _flow(2.0)
+    reg = ConformalRegion(flow, alpha=0.1).fit(flow.sample((200,)))
+    seen = []
+    generate = flow.generate
+
+    def recording_generate(z, context=None):
+        seen.append(flow.training)
+        return generate(z, context)
+
+    flow.generate = recording_generate
+    flow.train()
+    reg.sample(10)
+    assert seen == [False]
+    assert flow.training

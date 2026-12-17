@@ -21,16 +21,22 @@ library.
 
 Guarantees
 ----------
-Let the flow be fixed (trained on data disjoint from the calibration set) and
-let the ``n`` calibration pairs and the test pair be exchangeable.
+Let the flow (and, for the residual variant, the predictor) be fixed, i.e.
+trained on data disjoint from the calibration set, and evaluated in eval mode
+so that the score of a point does not depend on the other points of a batch.
 
-* **Marginal** (``delta=None``): with ``k = ceil((n + 1)(1 - alpha))`` and
+* **Marginal** (``delta=None``): assume the ``n`` calibration pairs and the
+  test pair are exchangeable. With ``k = ceil((n + 1)(1 - alpha))`` and
   ``q̂`` the ``k``-th smallest calibration score (``q̂ = inf`` if ``k > n``),
   ``P(y ∈ C(x)) ≥ 1 - alpha``. The probability is over the calibration set
   *and* the test pair, so there is **no** guarantee conditional on ``x``. If
   the scores have no ties, additionally ``P(y ∈ C(x)) ≤ 1 - alpha + 1/(n+1)``;
   this upper bound does not hold with ties.
-* **PAC / training-conditional** (``delta`` given): ``k`` is the smallest index
+* **PAC / training-conditional** (``delta`` given): assume the calibration
+  pairs and the test pair are i.i.d. from the target distribution;
+  exchangeability alone is not enough here (an exchangeable sequence is a
+  mixture of i.i.d. sequences, and the statement for a fixed calibration set
+  does not survive the mixture). ``k`` is the smallest index
   with ``P(Binomial(n, 1 - alpha) ≥ k) ≤ delta``. For continuous scores the
   coverage of the region with threshold ``s_(k)`` is ``Beta(k, n + 1 - k)``
   (Vovk 2012, "Conditional validity of inductive conformal predictors"; Park et
@@ -54,11 +60,12 @@ that would be correct if the model were exact.
 
 from __future__ import annotations
 
+import contextlib
 import math
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
 
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 
 from cjd_flows.radial.geometry import log_unit_ball_volume, lp_norm, sample_unit_sphere
 
@@ -201,8 +208,11 @@ def conformal_pvalue(scores_cal: Tensor, scores: Tensor) -> Tensor:
     Returns:
         p-values with the shape of ``scores`` (float64).
     """
-    cal = torch.sort(torch.as_tensor(scores_cal).detach().flatten())[0].contiguous()
-    s = torch.as_tensor(scores).detach().to(cal.dtype)
+    cal = torch.as_tensor(scores_cal).detach().flatten()
+    s = torch.as_tensor(scores).detach()
+    dtype = torch.promote_types(cal.dtype, s.dtype)  # never narrow (e.g. 2.5 -> 2)
+    cal = torch.sort(cal.to(dtype))[0].contiguous()
+    s = s.to(dtype)
     n = cal.numel()
     n_ge = n - torch.searchsorted(cal, s.contiguous().reshape(-1), right=False)
     return ((1.0 + n_ge.double()) / (n + 1.0)).reshape(s.shape)
@@ -261,6 +271,24 @@ class ConformalRegion:
         self.k: Optional[int] = None
 
     # ------------------------------------------------------------- helpers
+    @contextlib.contextmanager
+    def _eval_mode(self) -> Iterator[None]:
+        """Puts the flow and a module predictor into eval mode, restoring their modes afterwards.
+
+        Dropout or BatchNorm in training mode would make the score of a point
+        random or dependent on the rest of the batch, which breaks the
+        exchangeability argument behind the guarantees.
+        """
+        modules = [m for m in (self.flow, self.predictor) if isinstance(m, nn.Module)]
+        modes = [m.training for m in modules]
+        for m in modules:
+            m.eval()
+        try:
+            yield
+        finally:
+            for m, mode in zip(modules, modes):
+                m.train(mode)
+
     def _target(self, y: Tensor, x: Optional[Tensor]) -> Tensor:
         if self.predictor is None:
             return y
@@ -270,16 +298,12 @@ class ConformalRegion:
             return y - self.predictor(x)
 
     def _score(self, y: Tensor, context: Optional[Tensor], x: Optional[Tensor], batch_size: int) -> Tensor:
-        t = self._target(y, x)
-        was_training = self.flow.training
-        self.flow.eval()
-        try:
+        with self._eval_mode():
+            t = self._target(y, x)
             out = []
             for i in range(0, t.shape[0], batch_size):
                 c = None if context is None else context[i : i + batch_size]
                 out.append(latent_norm_score(self.flow, t[i : i + batch_size], c, self.p, self.center))
-        finally:
-            self.flow.train(was_training)
         return torch.cat(out)
 
     def _check_fitted(self) -> Tensor:
@@ -387,11 +411,12 @@ class ConformalRegion:
         u = sample_unit_sphere(n, shape, self.p, device=ref.device, dtype=ref.dtype)
         rad = r.to(ref) * torch.rand(n, device=ref.device, dtype=ref.dtype) ** (1.0 / d)
         z = _base_center(self.flow, self.center, ref) + rad.reshape(n, *([1] * len(shape))) * u
-        out = self.flow.generate(z, context)
-        if self.predictor is not None:
-            if x is None:
-                raise ValueError("the residual variant needs the predictor input `x`")
-            out = out + self.predictor(x)
+        if self.predictor is not None and x is None:
+            raise ValueError("the residual variant needs the predictor input `x`")
+        with self._eval_mode():  # the same maps as in calibration
+            out = self.flow.generate(z, context)
+            if self.predictor is not None:
+                out = out + self.predictor(x)
         return out
 
 
