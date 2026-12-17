@@ -62,6 +62,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+from fractions import Fraction
 from typing import Callable, Iterator, Optional
 
 import torch
@@ -77,9 +78,6 @@ __all__ = [
     "ConformalRegion",
     "empirical_coverage",
 ]
-
-_TOL = 1e-9
-
 
 def _base_p(flow, p: Optional[float]) -> float:
     if p is not None:
@@ -158,7 +156,9 @@ def conformal_index(n: int, alpha: float, delta: Optional[float] = None) -> int:
     if not 0.0 < alpha < 1.0:
         raise ValueError(f"alpha must be in (0, 1), got {alpha}")
     if delta is None:
-        return max(1, math.ceil((n + 1) * (1.0 - alpha) - _TOL))
+        # exact rational arithmetic on the float alpha: no rounding error that a
+        # tolerance would have to absorb, and never a rank below the rule
+        return max(1, math.ceil((n + 1) * (1 - Fraction(alpha))))
     if not 0.0 < delta < 1.0:
         raise ValueError(f"delta must be in (0, 1), got {delta}")
     if n == 0:

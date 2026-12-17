@@ -320,3 +320,10 @@ def test_batches_with_single_row_input_and_small_batch_size():
     calls.clear()
     reg.score(y, x=x, batch_size=4)
     assert max(calls) <= 4  # the predictor is batched as well
+
+
+def test_marginal_index_is_exact_at_quantile_boundaries():
+    assert conformal_index(1, 0.5 - 1e-12) == 2  # just below the boundary: rank must not drop
+    assert conformal_index(1, 0.5) == 1
+    assert conformal_index(999, 0.1) == 900  # (n+1)(1-alpha) = 900 up to float noise
+    assert conformal_index(99, 0.05) == 95
