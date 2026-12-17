@@ -45,7 +45,8 @@ jobs:
     permissions:
       contents: read
       issues: read
-      id-token: write
+      # No id-token: the explicit github_token input makes OIDC unnecessary,
+      # and an OIDC identity could be exchanged for a write-capable app token.
     steps:
       - uses: actions/checkout@v4
         with:
