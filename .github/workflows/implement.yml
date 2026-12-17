@@ -131,7 +131,7 @@ jobs:
           test -s "$RUNNER_TEMP/pr_body.md" || { echo "::error::the agent wrote no PR description"; exit 1; }
           git add -A
           if git diff --cached --quiet; then echo "::error::the agent made no changes"; exit 1; fi
-          git diff --cached --name-only --no-renames -z | python3 -c 'import re, sys; bad = [p for p in sys.stdin.buffer.read().decode("utf-8", "surrogateescape").split("\0") if re.match(r"\.github/|pyproject\.toml$|uv\.lock$", p)]; print(*bad, sep="\n"); sys.exit(1 if bad else 0)' \
+          git diff --cached --name-only --no-renames -z | python3 -I -c 'import re, sys; bad = [p for p in sys.stdin.buffer.read().decode("utf-8", "surrogateescape").split("\0") if re.match(r"\.github/|pyproject\.toml$|uv\.lock$", p)]; print(*bad, sep="\n"); sys.exit(1 if bad else 0)' \
             || { echo "::error::the agent changed files it must not touch (listed above)"; exit 1; }
           git diff --cached --stat
           git diff --cached --binary > "$RUNNER_TEMP/agent.patch"
@@ -169,7 +169,7 @@ jobs:
           git switch -c "$branch"
           git apply --index "$RUNNER_TEMP/out/agent.patch"
           # Check again here: the agent's runner could have altered the first check.
-          git diff --cached --name-only --no-renames -z | python3 -c 'import re, sys; bad = [p for p in sys.stdin.buffer.read().decode("utf-8", "surrogateescape").split("\0") if re.match(r"\.github/|pyproject\.toml$|uv\.lock$", p)]; print(*bad, sep="\n"); sys.exit(1 if bad else 0)' \
+          git diff --cached --name-only --no-renames -z | python3 -I -c 'import re, sys; bad = [p for p in sys.stdin.buffer.read().decode("utf-8", "surrogateescape").split("\0") if re.match(r"\.github/|pyproject\.toml$|uv\.lock$", p)]; print(*bad, sep="\n"); sys.exit(1 if bad else 0)' \
             || { echo "::error::the patch changes files the agent must not touch (listed above)"; exit 1; }
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
