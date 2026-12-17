@@ -131,9 +131,8 @@ jobs:
           test -s "$RUNNER_TEMP/pr_body.md" || { echo "::error::the agent wrote no PR description"; exit 1; }
           git add -A
           if git diff --cached --quiet; then echo "::error::the agent made no changes"; exit 1; fi
-          if git diff --cached --name-only | grep -E '^(\.github/|pyproject\.toml$|uv\.lock$)'; then
-            echo "::error::the agent changed files it must not touch (listed above)"; exit 1
-          fi
+          git diff --cached --name-only --no-renames -z | python3 -c 'import re, sys; bad = [p for p in sys.stdin.buffer.read().decode("utf-8", "surrogateescape").split("\0") if re.match(r"\.github/|pyproject\.toml$|uv\.lock$", p)]; print(*bad, sep="\n"); sys.exit(1 if bad else 0)' \
+            || { echo "::error::the agent changed files it must not touch (listed above)"; exit 1; }
           git diff --cached --stat
           git diff --cached --binary > "$RUNNER_TEMP/agent.patch"
           mkdir -p "$RUNNER_TEMP/out" && cp "$RUNNER_TEMP/agent.patch" "$RUNNER_TEMP/pr_body.md" "$RUNNER_TEMP/out/"
@@ -169,11 +168,15 @@ jobs:
           title=$(gh issue view "$ISSUE" --json title -q .title | sed 's/^Proposal: *//')
           git switch -c "$branch"
           git apply --index "$RUNNER_TEMP/out/agent.patch"
+          # Check again here: the agent's runner could have altered the first check.
+          git diff --cached --name-only --no-renames -z | python3 -c 'import re, sys; bad = [p for p in sys.stdin.buffer.read().decode("utf-8", "surrogateescape").split("\0") if re.match(r"\.github/|pyproject\.toml$|uv\.lock$", p)]; print(*bad, sep="\n"); sys.exit(1 if bad else 0)' \
+            || { echo "::error::the patch changes files the agent must not touch (listed above)"; exit 1; }
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "$title (#$ISSUE)" -m "Implemented by the implementation agent (.github/workflows/implement.yml)."
           git push --force origin "$branch"  # agent-owned branch; a rerun replaces it
-          if url=$(gh pr view "$branch" --json url -q .url 2>/dev/null); then
+          url=$(gh pr list --head "$branch" --state open --json url -q '.[0].url // empty')
+          if [ -n "$url" ]; then
             gh pr edit "$branch" --body-file "$RUNNER_TEMP/out/pr_body.md"
           else
             url=$(gh pr create --draft --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/out/pr_body.md")
