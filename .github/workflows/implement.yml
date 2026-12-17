@@ -52,6 +52,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Treat all files as plain bytes (no LFS filter)
+        # .gitattributes routes images through LFS, but some are committed as
+        # plain blobs; with the filter active, `git add`/`git apply --index`
+        # would turn them into LFS pointers or refuse them.
+        run: echo '* -filter' >> .git/info/attributes
+
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
@@ -171,6 +177,12 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Treat all files as plain bytes (no LFS filter)
+        # .gitattributes routes images through LFS, but some are committed as
+        # plain blobs; with the filter active, `git add`/`git apply --index`
+        # would turn them into LFS pointers or refuse them.
+        run: echo '* -filter' >> .git/info/attributes
 
       - uses: actions/download-artifact@v4
         with:
