@@ -279,3 +279,44 @@ def test_sample_runs_in_eval_mode():
     reg.sample(10)
     assert seen == [False]
     assert flow.training
+
+
+def test_frozen_submodule_mode_is_preserved():
+    flow = _flow(2.0)
+    predictor = torch.nn.Sequential(torch.nn.Linear(2, D), torch.nn.BatchNorm1d(D)).double()
+    predictor.train()
+    predictor[1].eval()  # deliberately frozen child
+    x = torch.randn(20, 2, dtype=torch.float64)
+    reg = ConformalRegion(flow, alpha=0.1, predictor=predictor).fit(torch.randn(20, D, dtype=torch.float64), x_cal=x)
+    reg.sample(5, x=x[:5])
+    assert predictor.training and predictor[0].training
+    assert not predictor[1].training
+
+
+def test_empty_input_gives_empty_scores():
+    flow = _flow(2.0)
+    empty = torch.empty(0, D, dtype=torch.float64)
+    reg = ConformalRegion(flow, alpha=0.1).fit(empty)
+    assert math.isinf(reg.radius.item())
+    assert reg.score(empty).shape == (0,)
+    assert reg.contains(empty).shape == (0,)
+
+
+def test_batches_with_single_row_input_and_small_batch_size():
+    torch.manual_seed(8)
+    flow = _flow(2.0)
+    calls = []
+
+    def predictor(x):
+        calls.append(x.shape[0])
+        return x @ torch.ones(2, D, dtype=torch.float64)
+
+    y = torch.randn(10, D, dtype=torch.float64)
+    reg = ConformalRegion(flow, alpha=0.1, predictor=predictor)
+    x1 = torch.randn(1, 2, dtype=torch.float64)  # one predictor input for all points
+    batched = reg.score(y, x=x1, batch_size=3)
+    assert torch.allclose(batched, reg.score(y, x=x1.expand(10, 2)))
+    x = torch.randn(10, 2, dtype=torch.float64)
+    calls.clear()
+    reg.score(y, x=x, batch_size=4)
+    assert max(calls) <= 4  # the predictor is batched as well

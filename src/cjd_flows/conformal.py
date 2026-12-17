@@ -279,31 +279,44 @@ class ConformalRegion:
         random or dependent on the rest of the batch, which breaks the
         exchangeability argument behind the guarantees.
         """
-        modules = [m for m in (self.flow, self.predictor) if isinstance(m, nn.Module)]
-        modes = [m.training for m in modules]
-        for m in modules:
-            m.eval()
+        roots = [m for m in (self.flow, self.predictor) if isinstance(m, nn.Module)]
+        # Remember every submodule's flag: restoring only the roots would, e.g.,
+        # put a deliberately frozen BatchNorm child back into training mode.
+        modes = [(m, m.training) for root in roots for m in root.modules()]
+        for root in roots:
+            root.eval()
         try:
             yield
         finally:
-            for m, mode in zip(modules, modes):
-                m.train(mode)
+            for m, mode in modes:
+                m.training = mode
 
     def _target(self, y: Tensor, x: Optional[Tensor]) -> Tensor:
         if self.predictor is None:
             return y
-        if x is None:
-            raise ValueError("the residual variant needs the predictor input `x`")
         with torch.no_grad():
             return y - self.predictor(x)
 
     def _score(self, y: Tensor, context: Optional[Tensor], x: Optional[Tensor], batch_size: int) -> Tensor:
+        if self.predictor is not None and x is None:
+            raise ValueError("the residual variant needs the predictor input `x`")
+        n = y.shape[0]
+        if n == 0:
+            ref = self.flow._ref()
+            return torch.empty(0, dtype=ref.dtype, device=ref.device)
+
+        def rows(t: Optional[Tensor], i: int) -> Optional[Tensor]:
+            # a single row (context or predictor input) applies to every point
+            if t is None or t.shape[0] == 1:
+                return t
+            return t[i : i + batch_size]
+
+        out = []
         with self._eval_mode():
-            t = self._target(y, x)
-            out = []
-            for i in range(0, t.shape[0], batch_size):
-                c = None if context is None else context[i : i + batch_size]
-                out.append(latent_norm_score(self.flow, t[i : i + batch_size], c, self.p, self.center))
+            for i in range(0, n, batch_size):
+                # the predictor runs per batch too, so batch_size bounds its memory
+                t = self._target(y[i : i + batch_size], rows(x, i))
+                out.append(latent_norm_score(self.flow, t, rows(context, i), self.p, self.center))
         return torch.cat(out)
 
     def _check_fitted(self) -> Tensor:
