@@ -191,4 +191,8 @@ jobs:
         # Pull requests opened with GITHUB_TOKEN do not trigger workflows;
         # workflow_dispatch is the documented exception. The check runs attach
         # to the commit and show up on the PR.
-        run: gh workflow run testing.yml --ref "agent/issue-$ISSUE"
+        # docs.yml deploys only on pushes to main, so a dispatch on the branch
+        # just builds (warnings are errors).
+        run: |
+          gh workflow run testing.yml --ref "agent/issue-$ISSUE"
+          gh workflow run docs.yml --ref "agent/issue-$ISSUE"
