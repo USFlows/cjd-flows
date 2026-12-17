@@ -1,12 +1,13 @@
 # Implementation agent (issue #98, stage 2): implements a proposal once a
-# maintainer has added the label `agent-ready` and opens a draft pull request.
+# maintainer has added the label `agent-ready` and pushes a branch for review.
 # Merging stays with the maintainer (MISSION.md, "Process").
 #
 # Two jobs, so that the agent never holds a token with write access:
 #   1. `implement` (read-only token): the agent edits the working tree and runs
 #      the tests; the result is uploaded as a patch.
-#   2. `open-pr` (write token, no agent): applies the patch, pushes a branch
-#      `agent/issue-<n>`, opens a draft PR and starts CI on it.
+#   2. `publish` (write token, no agent): applies the patch, pushes a branch
+#      `agent/issue-<n>` and comments on the issue with a link that opens the
+#      PR (the organization does not allow Actions to create PRs).
 #
 # Authentication: the Claude Pro OAuth token in the repository secret
 # CLAUDE_CODE_OAUTH_TOKEN (see scout.yml). Runs count against the usage limits
@@ -164,15 +165,15 @@ jobs:
           path: ${{ runner.temp }}/out/
           retention-days: 7
 
-  open-pr:
+  publish:
     needs: implement
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
-      pull-requests: write
+      pull-requests: write  # only to update the description of an open PR
       issues: write
-      actions: write
+      actions: write        # dispatch CI on a rerun with an open PR
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -189,7 +190,7 @@ jobs:
           name: agent-result
           path: ${{ runner.temp }}/out
 
-      - name: Commit, push and open a draft pull request
+      - name: Commit and push the branch
         run: |
           branch="agent/issue-$ISSUE"
           title=$(gh issue view "$ISSUE" --json title -q .title | sed 's/^Proposal: *//')
@@ -202,21 +203,51 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "$title (#$ISSUE)" -m "Implemented by the implementation agent (.github/workflows/implement.yml)."
           git push --force origin "$branch"  # agent-owned branch; a rerun replaces it
-          url=$(gh pr list --head "$branch" --state open --json url -q '.[0].url // empty')
-          if [ -n "$url" ]; then
-            gh pr edit "$branch" --body-file "$RUNNER_TEMP/out/pr_body.md"
-          else
-            url=$(gh pr create --draft --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/out/pr_body.md")
-          fi
-          echo "PR: $url"
-          gh issue comment "$ISSUE" --body "The implementation agent opened $url (draft). Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          printf '%s' "$title" > "$RUNNER_TEMP/title.txt"
 
-      - name: Start CI on the branch
-        # Pull requests opened with GITHUB_TOKEN do not trigger workflows;
-        # workflow_dispatch is the documented exception. The check runs attach
-        # to the commit and show up on the PR.
-        # docs.yml deploys only on pushes to main, so a dispatch on the branch
-        # just builds (warnings are errors).
+      - name: Hand over to the maintainer
+        # The USFlows organization does not allow GitHub Actions to create pull
+        # requests. The maintainer opens the PR from a link in an issue comment;
+        # a PR opened by a person also triggers CI the normal way. On a rerun
+        # with an open PR, the PR picks up the new commit; its description is
+        # updated and CI is dispatched (pushes with GITHUB_TOKEN trigger no
+        # workflows; workflow_dispatch is the documented exception, and
+        # docs.yml deploys only on pushes to main).
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
         run: |
-          gh workflow run testing.yml --ref "agent/issue-$ISSUE"
-          gh workflow run docs.yml --ref "agent/issue-$ISSUE"
+          branch="agent/issue-$ISSUE"
+          pr=$(gh pr list --head "$branch" --state open --json url -q '.[0].url // empty')
+          if [ -n "$pr" ]; then
+            gh pr edit "$branch" --body-file "$RUNNER_TEMP/out/pr_body.md"
+            gh workflow run testing.yml --ref "$branch"
+            gh workflow run docs.yml --ref "$branch"
+            gh issue comment "$ISSUE" --body "The implementation agent updated \`$branch\` and the description of $pr. Run: $RUN_URL"
+            exit 0
+          fi
+          python3 -I - "$RUNNER_TEMP/title.txt" "$RUNNER_TEMP/out/pr_body.md" "$RUNNER_TEMP/comment.md" <<'EOF'
+          import os, sys, urllib.parse
+          title = open(sys.argv[1]).read()
+          body = open(sys.argv[2]).read()
+          issue, branch = os.environ["ISSUE"], f"agent/issue-{os.environ['ISSUE']}"
+          def compare_url(link_body):
+              return (f"{os.environ['REPO_URL']}/compare/main...{branch}?expand=1&"
+                      + urllib.parse.urlencode({"title": title, "body": link_body}, quote_via=urllib.parse.quote))
+          url = compare_url(body)
+          if len(url) > 6000:  # keep the complete URL well below browser/server limits
+              url = compare_url(f"Closes #{issue}.\n\nPaste the description from the implementation agent's comment on #{issue} here (copy button on the code block).")
+          if len(body) > 60000:  # GitHub comments are limited to 65536 characters
+              body = body[:60000] + "\n\n[truncated; full text in the run artifact]"
+          fence = "~~~~"
+          while fence in body:
+              fence += "~"
+          comment = (
+              f"The implementation agent pushed the branch `{branch}` ([run]({os.environ['RUN_URL']})).\n\n"
+              f"**[Open the pull request]({url})** (choose \"Create draft pull request\" if you want a draft). "
+              "CI starts when the PR is opened.\n\n"
+              "<details><summary>PR description written by the agent (raw Markdown, use the copy button)</summary>\n\n"
+              f"{fence}markdown\n{body}\n{fence}\n\n</details>\n")
+          open(sys.argv[3], "w").write(comment)
+          EOF
+          gh issue comment "$ISSUE" --body-file "$RUNNER_TEMP/comment.md"
