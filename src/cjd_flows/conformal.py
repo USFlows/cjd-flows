@@ -68,6 +68,7 @@ from typing import Callable, Iterator, Optional
 import torch
 from torch import Tensor, nn
 
+from cjd_flows.core import StandardNormal
 from cjd_flows.radial.geometry import log_unit_ball_volume, lp_norm, sample_unit_sphere
 
 __all__ = [
@@ -82,18 +83,28 @@ __all__ = [
 def _base_p(flow, p: Optional[float]) -> float:
     if p is not None:
         return float(p)
-    return float(getattr(flow.base, "p", 2.0))
+    if hasattr(flow.base, "p"):
+        return float(flow.base.p)
+    if isinstance(flow.base, StandardNormal):
+        return 2.0
+    raise ValueError(f"cannot infer the norm exponent of {type(flow.base).__name__}; pass `p` explicitly")
 
 
 def _base_center(flow, center: Optional[Tensor], ref: Tensor) -> Tensor:
     if center is not None:
         return torch.as_tensor(center).to(ref).reshape(flow.latent_shape)
-    loc = getattr(flow.base, "loc", None)
+    base = flow.base
+    if hasattr(base, "locs"):
+        raise ValueError(
+            f"{type(base).__name__} has several centres, so the latent ball has no canonical centre; "
+            "pass `center` explicitly (coverage still holds, but the region is then not a density level set)"
+        )
+    loc = getattr(base, "loc", None)
     if isinstance(loc, Tensor):
         return loc.detach().to(ref)
-    if hasattr(flow.base, "locs"):
-        raise ValueError("the base has several centres; pass `center` explicitly")
-    return ref.new_zeros(flow.latent_shape)
+    if isinstance(base, StandardNormal):
+        return ref.new_zeros(flow.latent_shape)
+    raise ValueError(f"cannot infer the centre of {type(base).__name__}; pass `center` explicitly")
 
 
 @torch.no_grad()

@@ -327,3 +327,30 @@ def test_marginal_index_is_exact_at_quantile_boundaries():
     assert conformal_index(1, 0.5) == 1
     assert conformal_index(999, 0.1) == 900  # (n+1)(1-alpha) = 900 up to float noise
     assert conformal_index(99, 0.05) == 95
+
+
+def test_multi_centre_and_unknown_bases_need_explicit_centre():
+    from cjd_flows.core import BaseDistribution
+    from cjd_flows.radial.base import RadialMixture
+
+    locs = torch.tensor([[-2.0, 0.0, 0.0], [2.0, 0.0, 0.0]], dtype=torch.float64)
+    mix = Flow(Identity(), RadialMixture((D,), n_components=2, locs=locs, p=2.0).double()).double()
+    y = torch.randn(50, D, dtype=torch.float64)
+    with pytest.raises(ValueError, match="several centres"):
+        ConformalRegion(mix, alpha=0.1).fit(y)
+    ConformalRegion(mix, alpha=0.1, center=torch.zeros(D)).fit(y)  # explicit centre is allowed
+
+    class Custom(BaseDistribution):
+        def __init__(self):
+            super().__init__()
+            self.event_shape = (D,)
+
+    flow = Flow(Identity(), StandardNormal((D,)).double()).double()
+    flow.base = Custom()
+    with pytest.raises(ValueError, match="norm exponent"):
+        ConformalRegion(flow, alpha=0.1)
+    with pytest.raises(ValueError, match="centre"):
+        ConformalRegion(flow, alpha=0.1, p=2.0).fit(y)
+    # StandardNormal keeps the default: centre 0, p = 2
+    std = Flow(Identity(), StandardNormal((D,)).double()).double()
+    assert torch.allclose(ConformalRegion(std, alpha=0.1).score(y), y.norm(dim=1))
