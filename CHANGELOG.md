@@ -4,6 +4,18 @@ All notable changes to this project are documented in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **Conformal prediction regions** (`cjd_flows.conformal`): split-conformal
+  regions `f^{-1}(B_p(c, q̂))` from the latent norm score (CONTRA, Fang, Tan,
+  Huang, arXiv:2605.08561), with `latent_norm_score`, `conformal_radius`,
+  `ConformalRegion` (`fit`, `contains`, `pvalue`, exact `log_volume`, uniform
+  `sample`, residual variant via `predictor`), optional PAC
+  (training-conditional) calibration via `delta`, conformal p-values with a
+  guaranteed false-alarm rate, and `empirical_coverage`.
+
 ## [1.0.1] - 2026-12-16
 
 ### Fixed

@@ -21,6 +21,7 @@ data to latent (the normalizing direction used for likelihoods),
    train
    data
    scores
+   conformal
    evaluation
    export
    io
