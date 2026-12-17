@@ -91,5 +91,8 @@ good it is in general.
 2. **Approval:** a maintainer adds the label `agent-ready`. Nothing is
    implemented without it.
 3. **Implementation:** a pull request that meets the acceptance criteria above,
-   reviewed by CI and code review.
+   reviewed by CI and code review. Adding `agent-ready` starts the
+   implementation agent (`.github/workflows/implement.yml`), which opens a draft
+   pull request from the branch `agent/issue-<n>`. Maintainer comments on the
+   issue are passed to the agent and refine the proposal.
 4. **Merge:** always by a maintainer.

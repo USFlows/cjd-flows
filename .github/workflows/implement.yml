@@ -1,0 +1,188 @@
+# Implementation agent (issue #98, stage 2): implements a proposal once a
+# maintainer has added the label `agent-ready` and opens a draft pull request.
+# Merging stays with the maintainer (MISSION.md, "Process").
+#
+# Two jobs, so that the agent never holds a token with write access:
+#   1. `implement` (read-only token): the agent edits the working tree and runs
+#      the tests; the result is uploaded as a patch.
+#   2. `open-pr` (write token, no agent): applies the patch, pushes a branch
+#      `agent/issue-<n>`, opens a draft PR and starts CI on it.
+#
+# Authentication: the Claude Pro OAuth token in the repository secret
+# CLAUDE_CODE_OAUTH_TOKEN (see scout.yml). Runs count against the usage limits
+# of that subscription.
+name: Implementation agent
+
+on:
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: "Issue number (must carry the label agent-ready)"
+        required: true
+      model:
+        description: "Claude model"
+        default: "claude-sonnet-5-5"
+      debug:
+        description: "Show the agent's full transcript in the log (public!)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: implement-${{ github.event.issue.number || inputs.issue }}
+  cancel-in-progress: false
+
+env:
+  ISSUE: ${{ github.event.issue.number || inputs.issue }}
+  UV_TORCH_BACKEND: cpu
+
+jobs:
+  implement:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'agent-ready'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      issues: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install (core dependencies, CPU torch)
+        run: |
+          uv venv
+          uv pip install -e . --group dev
+
+      - name: Collect the approved proposal
+        # Only the issue body and comments by maintainers/collaborators reach
+        # the agent; comments by anyone else are dropped.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue view "$ISSUE" --json number,title,body,labels,comments > "$RUNNER_TEMP/issue.json"
+          python3 - "$RUNNER_TEMP/issue.json" "$RUNNER_TEMP/task.md" <<'EOF'
+          import json, sys
+          issue = json.load(open(sys.argv[1]))
+          labels = {label["name"] for label in issue["labels"]}
+          if "agent-ready" not in labels:
+              sys.exit(f"issue #{issue['number']} does not carry the label agent-ready")
+          trusted = {"OWNER", "MEMBER", "COLLABORATOR"}
+          parts = [f"# Issue #{issue['number']}: {issue['title']}\n", issue["body"] or ""]
+          for c in issue["comments"]:
+              if c.get("authorAssociation") in trusted:
+                  parts.append(f"\n\n---\n## Maintainer comment ({c['author']['login']}, {c['createdAt']})\n\n{c['body']}")
+          open(sys.argv[2], "w").write("\n".join(parts))
+          EOF
+          cat "$RUNNER_TEMP/task.md"
+
+      - uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          show_full_output: ${{ inputs.debug == true }}
+          claude_args: |
+            --model ${{ inputs.model || 'claude-sonnet-5-5' }}
+            --max-turns 200
+            --permission-mode default
+            --allowedTools "Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,Bash(uv run --no-sync pytest:*),Bash(uv run --no-sync python:*),Bash(uvx ruff:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(ls:*)"
+          prompt: |
+            You are the implementation agent of the repository ${{ github.repository }}.
+            A maintainer approved the proposal in ${{ runner.temp }}/task.md for
+            implementation. Maintainer comments in that file refine or override the
+            proposal; where they conflict, the latest maintainer comment wins.
+
+            1. Read ${{ runner.temp }}/task.md, MISSION.md, docs/design.md and the parts
+               of src/cjd_flows/ and tests/ that the change touches. Reuse what exists
+               (e.g. the radial level-set helpers) instead of duplicating it.
+            2. Read the cited paper itself, not only the abstract: try
+               https://arxiv.org/html/<id>, then the PDF. Check the claims the
+               implementation relies on (theorem statements, their assumptions,
+               definitions, constants). If the proposal and the paper disagree, follow
+               the paper and say so in the PR description. If you cannot access the
+               paper, say so.
+            3. Implement the change so that it meets every acceptance criterion in
+               MISSION.md: design rules, tests, Google-style docstrings with type
+               hints and paper citation, an entry in docs/api/, a CHANGELOG.md entry
+               under "Unreleased". No new dependencies; do not touch pyproject.toml,
+               uv.lock or .github/.
+            4. Run `uv run --no-sync pytest -m "not slow and not gpu" -n auto` and
+               `uvx ruff check .` until both pass. Keep statistical tests deterministic
+               (fixed seeds) and fast (a few seconds each).
+            5. Do not commit, push or open anything; a later step does that. Write the
+               pull request description to ${{ runner.temp }}/pr_body.md with these
+               sections: Summary (start with "Closes #${{ env.ISSUE }}."), What was
+               implemented, Paper check (which claims you verified and where in the
+               paper they are stated), Why the log-determinant stays constant (or why
+               the change does not affect it), Deviations from the proposal, Tests,
+               Open questions for the maintainer.
+
+            Finish with a short summary of what you did.
+
+      - name: Package the result
+        run: |
+          test -s "$RUNNER_TEMP/pr_body.md" || { echo "::error::the agent wrote no PR description"; exit 1; }
+          git add -A
+          if git diff --cached --quiet; then echo "::error::the agent made no changes"; exit 1; fi
+          if git diff --cached --name-only | grep -E '^(\.github/|pyproject\.toml$|uv\.lock$)'; then
+            echo "::error::the agent changed files it must not touch (listed above)"; exit 1
+          fi
+          git diff --cached --stat
+          git diff --cached --binary > "$RUNNER_TEMP/agent.patch"
+          mkdir -p "$RUNNER_TEMP/out" && cp "$RUNNER_TEMP/agent.patch" "$RUNNER_TEMP/pr_body.md" "$RUNNER_TEMP/out/"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-result
+          path: ${{ runner.temp }}/out/
+          retention-days: 7
+
+  open-pr:
+    needs: implement
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: agent-result
+          path: ${{ runner.temp }}/out
+
+      - name: Commit, push and open a draft pull request
+        run: |
+          branch="agent/issue-$ISSUE"
+          title=$(gh issue view "$ISSUE" --json title -q .title | sed 's/^Proposal: *//')
+          git switch -c "$branch"
+          git apply --index "$RUNNER_TEMP/out/agent.patch"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "$title (#$ISSUE)" -m "Implemented by the implementation agent (.github/workflows/implement.yml)."
+          git push --force origin "$branch"  # agent-owned branch; a rerun replaces it
+          if url=$(gh pr view "$branch" --json url -q .url 2>/dev/null); then
+            gh pr edit "$branch" --body-file "$RUNNER_TEMP/out/pr_body.md"
+          else
+            url=$(gh pr create --draft --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/out/pr_body.md")
+          fi
+          echo "PR: $url"
+          gh issue comment "$ISSUE" --body "The implementation agent opened $url (draft). Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+      - name: Start CI on the branch
+        # Pull requests opened with GITHUB_TOKEN do not trigger workflows;
+        # workflow_dispatch is the documented exception. The check runs attach
+        # to the commit and show up on the PR.
+        run: gh workflow run testing.yml --ref "agent/issue-$ISSUE"
