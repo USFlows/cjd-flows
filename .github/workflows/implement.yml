@@ -231,11 +231,12 @@ jobs:
           title = open(sys.argv[1]).read()
           body = open(sys.argv[2]).read()
           issue, branch = os.environ["ISSUE"], f"agent/issue-{os.environ['ISSUE']}"
-          link_body = body
-          if len(urllib.parse.quote(link_body)) > 6000:  # keep the URL well below browser/server limits
-              link_body = f"Closes #{issue}.\n\nPaste the description from the implementation agent's comment on #{issue} here (copy button on the code block)."
-          url = (f"{os.environ['REPO_URL']}/compare/main...{branch}?expand=1&"
-                 + urllib.parse.urlencode({"title": title, "body": link_body}, quote_via=urllib.parse.quote))
+          def compare_url(link_body):
+              return (f"{os.environ['REPO_URL']}/compare/main...{branch}?expand=1&"
+                      + urllib.parse.urlencode({"title": title, "body": link_body}, quote_via=urllib.parse.quote))
+          url = compare_url(body)
+          if len(url) > 6000:  # keep the complete URL well below browser/server limits
+              url = compare_url(f"Closes #{issue}.\n\nPaste the description from the implementation agent's comment on #{issue} here (copy button on the code block).")
           if len(body) > 60000:  # GitHub comments are limited to 65536 characters
               body = body[:60000] + "\n\n[truncated; full text in the run artifact]"
           fence = "~~~~"
