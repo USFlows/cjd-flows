@@ -231,6 +231,11 @@ It works with v1 flows (radial or Gaussian base) and with the 0.9 flows.
   as a proxy density, take a latent upper density level set, which is a norm
   ball, and verify properties over its image. `cjd_flows.export.to_onnx`
   exports `log_prob` / `forward` / `inverse` graphs.
+* **Conformal prediction regions**: `cjd_flows.conformal.ConformalRegion`
+  calibrates the latent ball on held-out data, giving regions with a
+  distribution-free coverage guarantee (marginal, or PAC with `delta`), exact
+  volume and uniform sampling, plus conformal p-values with a guaranteed
+  false-alarm rate (CONTRA, [arXiv:2605.08561](https://arxiv.org/abs/2605.08561)).
 
 ## Benchmarks
 
