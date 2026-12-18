@@ -44,6 +44,8 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'agent-ready'
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    outputs:
+      base_sha: ${{ steps.base.outputs.sha }}
     permissions:
       contents: read
       issues: read
@@ -54,6 +56,13 @@ jobs:
         with:
           ref: develop  # agent work builds on develop, never on main
           persist-credentials: false
+
+      - name: Record the base commit
+        # Set before the agent runs; the publish job checks out exactly this
+        # commit, so the patch applies to the tree the agent tested even if
+        # develop moves on in the meantime.
+        id: base
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Treat all files as plain bytes (no LFS filter)
         # .gitattributes routes images through LFS, but some are committed as
@@ -179,9 +188,14 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
+      - name: Validate the base commit
+        env:
+          BASE_SHA: ${{ needs.implement.outputs.base_sha }}
+        run: '[[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid base commit: $BASE_SHA"; exit 1; }'
+
       - uses: actions/checkout@v4
         with:
-          ref: develop
+          ref: ${{ needs.implement.outputs.base_sha }}  # the commit the agent worked on (from develop)
 
       - name: Treat all files as plain bytes (no LFS filter)
         # .gitattributes routes images through LFS, but some are committed as
