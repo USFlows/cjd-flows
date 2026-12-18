@@ -6,6 +6,8 @@ uses [semantic versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-18
+
 ### Added
 
 - **Conformal prediction regions** (`cjd_flows.conformal`): split-conformal
@@ -15,6 +17,7 @@ uses [semantic versioning](https://semver.org/).
   `sample`, residual variant via `predictor`), optional PAC
   (training-conditional) calibration via `delta`, conformal p-values with a
   guaranteed false-alarm rate, and `empirical_coverage`.
+- Tutorial "Conformal prediction regions" in the docs.
 
 ## [1.0.1] - 2026-12-16
 

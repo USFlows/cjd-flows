@@ -49,6 +49,7 @@ tutorials/quickstart
 tutorials/images
 tutorials/veriflow_onnx
 tutorials/anomaly_scores
+tutorials/conformal
 tutorials/evaluation
 tutorials/transformer_autoregressive
 ```

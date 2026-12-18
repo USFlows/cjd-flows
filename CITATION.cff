@@ -1,8 +1,8 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it using the metadata below."
 title: "CJD-Flows"
-version: "1.0.1"
-date-released: "2026-12-16"
+version: "1.1.0"
+date-released: "2026-12-18"
 doi: 10.1609/aaai.v40i33.40030
 url: "https://ojs.aaai.org/index.php/AAAI/article/view/40030"
 repository-code: "https://github.com/USFlows/cjd-flows"
