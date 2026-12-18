@@ -108,7 +108,8 @@ good it is in general.
   from `develop`.
 - Releases are cut periodically (rolling, roughly weekly to monthly): on
   `develop`, bump the version (`pyproject.toml`, `src/cjd_flows/__init__.py`,
-  `CITATION.cff`) and turn "Unreleased" into the new version section; open a
+  `CITATION.cff`), run `uv lock` (the lock file records the version), and
+  turn "Unreleased" into the new version section; open a
   pull request `develop` -> `main`; after the merge, tag `vX.Y.Z` on `main`.
   The tag publishes to PyPI, and the push to `main` deploys the docs.
 - Semantic versioning: new features bump the minor version, fixes only the
