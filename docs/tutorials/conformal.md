@@ -22,9 +22,10 @@ from cjd_flows import USFlow, fit
 from cjd_flows.conformal import ConformalRegion, empirical_coverage
 from cjd_flows.data.toy import make_toy
 
-x_train = make_toy("two_moons", 20_000, seed=0)
-x_cal = make_toy("two_moons", 2_000, seed=1)     # held out from training
-x_test = make_toy("two_moons", 5_000, seed=2)
+# eight_gaussians draws i.i.d. points, as the guarantees require
+x_train = make_toy("eight_gaussians", 20_000, seed=0)
+x_cal = make_toy("eight_gaussians", 2_000, seed=1)     # held out from training
+x_test = make_toy("eight_gaussians", 5_000, seed=2)
 
 flow = USFlow((2,), blocks=8, base="ggmix-monotone")
 fit(flow, x_train, epochs=30, lr=1e-3)
@@ -81,7 +82,7 @@ false-alarm rate**, unlike the model-based
 {func}`~cjd_flows.radial.levelsets.hdr_pvalue`:
 
 ```python
-x_out = 4 * torch.rand(2_000, 2) - 2              # anomalies: uniform on a box
+x_out = 8 * torch.rand(2_000, 2) - 4              # anomalies: uniform on a box
 print((region.pvalue(x_test) <= 0.05).float().mean())   # false-alarm rate ≈ 0.05 or less
 print((region.pvalue(x_out) <= 0.05).float().mean())    # detection rate
 ```
