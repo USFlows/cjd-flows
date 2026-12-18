@@ -90,10 +90,27 @@ good it is in general.
    filed by a person or by the literature scout.
 2. **Approval:** a maintainer adds the label `agent-ready`. Nothing is
    implemented without it.
-3. **Implementation:** a pull request that meets the acceptance criteria above,
-   reviewed by CI and code review. Adding `agent-ready` starts the
-   implementation agent (`.github/workflows/implement.yml`), which pushes the
+3. **Implementation:** a pull request against `develop` that meets the
+   acceptance criteria above, reviewed by CI and code review. Adding
+   `agent-ready` starts the implementation agent
+   (`.github/workflows/implement.yml`), which builds on `develop`, pushes the
    branch `agent/issue-<n>` and comments on the issue with a link that opens
-   the pull request. Maintainer comments on the
-   issue are passed to the agent and refine the proposal.
-4. **Merge:** always by a maintainer.
+   the pull request against `develop`. Maintainer comments on the issue are
+   passed to the agent and refine the proposal.
+4. **Merge:** always by a maintainer, into `develop`.
+
+## Branches and releases
+
+- `develop` is the default branch. Every pull request, by people or agents,
+  targets `develop`, and new entries go to the "Unreleased" section of
+  `CHANGELOG.md`.
+- `main` always equals the latest release. It only receives release merges
+  from `develop`.
+- Releases are cut periodically (rolling, roughly weekly to monthly): on
+  `develop`, bump the version (`pyproject.toml`, `src/cjd_flows/__init__.py`,
+  `CITATION.cff`), run `uv lock` (the lock file records the version), and
+  turn "Unreleased" into the new version section; open a
+  pull request `develop` -> `main`; after the merge, tag `vX.Y.Z` on `main`.
+  The tag publishes to PyPI, and the push to `main` deploys the docs.
+- Semantic versioning: new features bump the minor version, fixes only the
+  patch version.

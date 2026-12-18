@@ -1,6 +1,7 @@
 # Implementation agent (issue #98, stage 2): implements a proposal once a
 # maintainer has added the label `agent-ready` and pushes a branch for review.
-# Merging stays with the maintainer (MISSION.md, "Process").
+# Agent work targets `develop`; merging stays with the maintainer, and
+# releases go from develop to main (MISSION.md, "Process", "Releases").
 #
 # Two jobs, so that the agent never holds a token with write access:
 #   1. `implement` (read-only token): the agent edits the working tree and runs
@@ -43,6 +44,8 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'agent-ready'
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    outputs:
+      base_sha: ${{ steps.base.outputs.sha }}
     permissions:
       contents: read
       issues: read
@@ -51,7 +54,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: develop  # agent work builds on develop, never on main
           persist-credentials: false
+
+      - name: Record the base commit
+        # Set before the agent runs; the publish job checks out exactly this
+        # commit, so the patch applies to the tree the agent tested even if
+        # develop moves on in the meantime.
+        id: base
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Treat all files as plain bytes (no LFS filter)
         # .gitattributes routes images through LFS, but some are committed as
@@ -177,7 +188,14 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
+      - name: Validate the base commit
+        env:
+          BASE_SHA: ${{ needs.implement.outputs.base_sha }}
+        run: '[[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid base commit: $BASE_SHA"; exit 1; }'
+
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.implement.outputs.base_sha }}  # the commit the agent worked on (from develop)
 
       - name: Treat all files as plain bytes (no LFS filter)
         # .gitattributes routes images through LFS, but some are committed as
@@ -232,7 +250,7 @@ jobs:
           body = open(sys.argv[2]).read()
           issue, branch = os.environ["ISSUE"], f"agent/issue-{os.environ['ISSUE']}"
           def compare_url(link_body):
-              return (f"{os.environ['REPO_URL']}/compare/main...{branch}?expand=1&"
+              return (f"{os.environ['REPO_URL']}/compare/develop...{branch}?expand=1&"
                       + urllib.parse.urlencode({"title": title, "body": link_body}, quote_via=urllib.parse.quote))
           url = compare_url(body)
           if len(url) > 6000:  # keep the complete URL well below browser/server limits
