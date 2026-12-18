@@ -1,6 +1,7 @@
 # Implementation agent (issue #98, stage 2): implements a proposal once a
 # maintainer has added the label `agent-ready` and pushes a branch for review.
-# Merging stays with the maintainer (MISSION.md, "Process").
+# Agent work targets `develop`; merging stays with the maintainer, and
+# releases go from develop to main (MISSION.md, "Process", "Releases").
 #
 # Two jobs, so that the agent never holds a token with write access:
 #   1. `implement` (read-only token): the agent edits the working tree and runs
@@ -51,6 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: develop  # agent work builds on develop, never on main
           persist-credentials: false
 
       - name: Treat all files as plain bytes (no LFS filter)
@@ -178,6 +180,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: develop
 
       - name: Treat all files as plain bytes (no LFS filter)
         # .gitattributes routes images through LFS, but some are committed as
@@ -232,7 +236,7 @@ jobs:
           body = open(sys.argv[2]).read()
           issue, branch = os.environ["ISSUE"], f"agent/issue-{os.environ['ISSUE']}"
           def compare_url(link_body):
-              return (f"{os.environ['REPO_URL']}/compare/main...{branch}?expand=1&"
+              return (f"{os.environ['REPO_URL']}/compare/develop...{branch}?expand=1&"
                       + urllib.parse.urlencode({"title": title, "body": link_body}, quote_via=urllib.parse.quote))
           url = compare_url(body)
           if len(url) > 6000:  # keep the complete URL well below browser/server limits
