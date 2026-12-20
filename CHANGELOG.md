@@ -15,6 +15,10 @@ uses [semantic versioning](https://semver.org/).
 - Citation metadata (`CITATION.cff`, `CITATION.bib`, README, docs) spell the
   surname correctly as "Abu Zaid" (given name "Faried"); the BibTeX key of the
   VeriFlow paper is now `AbuZaid_Neider_Yalciner_2026`.
+- `LICENCE.md` uses the standard BSD 3-Clause text with explicit copyright
+  lines: appliedAI Institute for Europe gGmbH for code written before the move
+  to the USFlows organization (March 2026), Faried Abu Zaid for code written
+  since. The licence terms are unchanged.
 
 ## [1.1.0] - 2026-12-18
 
