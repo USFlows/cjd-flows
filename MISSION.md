@@ -108,9 +108,14 @@ good it is in general.
   from `develop`.
 - Releases are cut periodically (rolling, roughly weekly to monthly): on
   `develop`, bump the version (`pyproject.toml`, `src/cjd_flows/__init__.py`,
-  `CITATION.cff`), run `uv lock` (the lock file records the version), and
+  `CITATION.cff`, including `date-released`), run `uv lock` (the lock file records the version), and
   turn "Unreleased" into the new version section; open a
   pull request `develop` -> `main`; after the merge, tag `vX.Y.Z` on `main`.
   The tag publishes to PyPI, and the push to `main` deploys the docs.
+  Once PyPI has the new version, create the GitHub release from the tag with
+  the changelog section as notes and
+  `gh release create vX.Y.Z --discussion-category Announcements ...`, so the
+  release is also announced in Discussions. Zenodo archives every GitHub
+  release and mints a DOI for it.
 - Semantic versioning: new features bump the minor version, fixes only the
   patch version.
