@@ -2,7 +2,7 @@
 
 If you use this library, please cite the VeriFlow paper:
 
-> Zaid, F. A., Neider, D., and Yalciner, M. (2026). VeriFlow: Modeling
+> Abu Zaid, F., Neider, D., and Yalciner, M. (2026). VeriFlow: Modeling
 > Distributions for Neural Network Verification. *Proceedings of the AAAI
 > Conference on Artificial Intelligence*, 40(33), 28050-28058.
 > <https://doi.org/10.1609/aaai.v40i33.40030>
@@ -20,9 +20,9 @@ The repository provides
 [`CITATION.bib`](https://github.com/USFlows/cjd-flows/blob/main/CITATION.bib).
 
 ```bibtex
-@article{Zaid_Neider_Yalciner_2026,
+@article{AbuZaid_Neider_Yalciner_2026,
   title   = {VeriFlow: Modeling Distributions for Neural Network Verification},
-  author  = {Zaid, Faried Abu and Neider, Daniel and Yal{\c{c}}iner, Mustafa},
+  author  = {Abu Zaid, Faried and Neider, Daniel and Yal{\c{c}}iner, Mustafa},
   journal = {Proceedings of the AAAI Conference on Artificial Intelligence},
   volume  = {40},
   number  = {33},

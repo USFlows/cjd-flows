@@ -7,8 +7,8 @@ url: "https://usflows.github.io/cjd-flows/"
 repository-code: "https://github.com/USFlows/cjd-flows"
 license: "BSD-3-Clause"
 authors:
-  - family-names: "Zaid"
-    given-names: "Faried Abu"
+  - family-names: "Abu Zaid"
+    given-names: "Faried"
 preferred-citation:
   type: article
   title: "VeriFlow: Modeling Distributions for Neural Network Verification"
@@ -21,8 +21,8 @@ preferred-citation:
   doi: 10.1609/aaai.v40i33.40030
   url: "https://ojs.aaai.org/index.php/AAAI/article/view/40030"
   authors:
-    - family-names: "Zaid"
-      given-names: "Faried Abu"
+    - family-names: "Abu Zaid"
+      given-names: "Faried"
     - family-names: "Neider"
       given-names: "Daniel"
     - family-names: "Yalciner"
