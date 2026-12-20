@@ -1,0 +1,44 @@
+# Tests the implementation agent's sandbox (.github/agent/sbx) on a real
+# runner whenever the sandbox or the implementation workflow changes, and on
+# demand (e.g. after GitHub updates the runner image). The same self-test also
+# runs inside implement.yml before every agent run.
+name: Sandbox self-test
+
+on:
+  pull_request:
+    paths:
+      - ".github/agent/**"
+      - ".github/workflows/implement.yml"
+      - ".github/workflows/sandbox-selftest.yml"
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * 1"  # weekly: catch runner-image changes before an agent run does
+
+permissions:
+  contents: read
+
+env:
+  UV_TORCH_BACKEND: cpu
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Treat all files as plain bytes (no LFS filter, same as implement.yml)
+        run: echo '* -filter' >> .git/info/attributes
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: false
+      - name: Install (same as implement.yml)
+        run: |
+          uv venv
+          uv pip install -e . --group dev
+      - name: Set up the sandbox and test it (same as implement.yml)
+        run: |
+          .github/agent/sbx-setup.sh
+          .github/agent/sbx-selftest.sh /usr/local/bin/sbx

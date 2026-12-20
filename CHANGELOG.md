@@ -6,6 +6,25 @@ uses [semantic versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Security
+
+- The implementation agent runs every command in a bubblewrap sandbox
+  (`.github/agent/sbx`: no network, empty environment, hidden home and runner
+  temp dir, read-only system and `.git`), self-tested before each run and
+  weekly (`sandbox-selftest.yml`). Before, code the agent ran could read the
+  Claude token from the environment of the Claude process. The agent has no
+  Bash tool: it calls the sandbox through a small MCP server
+  (`.github/agent/sbx_mcp.py`) that passes the command to `sbx` without a
+  host shell, so no variable expansion or redirection happens outside.
+- Claude's file tools in the agent workflows are limited by permission rules
+  (edits only in the workspace, no reads of `/proc`, the runner temp dir or
+  Claude's config), and repository settings files are ignored
+  (`--setting-sources user`). The PR description is accepted only as a regular
+  file (no symlinks to host files).
+- The scout has no shell: it writes proposals to files and a separate job
+  without the agent files them; it no longer has `id-token: write` or
+  persisted checkout credentials.
+
 ### Changed
 
 - `CITATION.cff` now describes the software itself: the library author

@@ -99,6 +99,15 @@ good it is in general.
    passed to the agent and refine the proposal.
 4. **Merge:** always by a maintainer, into `develop`.
 
+Agent safety: the agents never hold a write token and never run a command
+outside a sandbox. The implementation agent has no shell; it runs commands only through the
+MCP tool of `sbx` (`.github/agent/`), a bubblewrap sandbox without network, secrets, other
+processes or write access to `.git`; it is self-tested before every run and
+weekly. The scout has no shell at all: it writes proposals to files, and a
+separate job without the agent files them as issues. Changes to
+`.github/agent/` or the agent workflows need the same care as changes to
+secrets.
+
 ## Branches and releases
 
 - `develop` is the default branch. Every pull request, by people or agents,

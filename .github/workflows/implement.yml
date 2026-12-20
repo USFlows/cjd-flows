@@ -10,6 +10,20 @@
 #      `agent/issue-<n>` and comments on the issue with a link that opens the
 #      PR (the organization does not allow Actions to create PRs).
 #
+# Sandbox: everything the agent executes (tests, scripts, code it wrote) runs
+# through .github/agent/sbx, a bubblewrap sandbox with no network, no view of
+# other processes, an empty environment, a read-only system and .git, and a
+# hidden home directory and runner temp dir. The agent reaches it only through
+# the MCP tool `mcp__sbx__run` (.github/agent/sbx_mcp.py), which passes the
+# command string to sbx without a host shell; the Bash tool is denied, since a
+# host shell would expand `$CLAUDE_CODE_OAUTH_TOKEN` or perform redirections
+# before sbx clears the environment. Without the sandbox, code the agent runs (or a prompt injection from a
+# fetched page) could read the Claude token from /proc/<pid>/environ and send
+# it out. Claude's own file tools are limited to the workspace by permission
+# rules (settings below). The sandbox is self-tested on the runner before the
+# agent starts (.github/agent/sbx-selftest.sh); if a check fails, the run
+# stops. Adapted from the AutStr factory.
+#
 # Authentication: the Claude Pro OAuth token in the repository secret
 # CLAUDE_CODE_OAUTH_TOKEN (see scout.yml). Runs count against the usage limits
 # of that subscription.
@@ -82,6 +96,17 @@ jobs:
           uv venv
           uv pip install -e . --group dev
 
+      - name: Set up the sandbox and test it
+        # sbx and its configuration (workspace path, read-only binds) are
+        # installed root-owned outside the workspace, derived now, before the
+        # agent runs; neither the agent nor its code can change them.
+        run: |
+          .github/agent/sbx-setup.sh
+          .github/agent/sbx-selftest.sh /usr/local/bin/sbx
+          # The agent's only way to run commands: the sbx MCP server, started
+          # with an empty environment.
+          printf '%s\n' '{"mcpServers": {"sbx": {"command": "/usr/bin/env", "args": ["-i", "/usr/bin/python3", "-I", "/usr/local/lib/sbx/sbx_mcp.py"]}}}' > "$RUNNER_TEMP/sbx-mcp.json"
+
       - name: Collect the approved proposal
         # Only the issue body and comments by maintainers/collaborators reach
         # the agent; comments by anyone else are dropped. For label-triggered
@@ -94,8 +119,11 @@ jobs:
           EVENT_TITLE: ${{ github.event.issue.title }}
           EVENT_BODY: ${{ github.event.issue.body }}
         run: |
+          # The agent's files live in .agent/ inside the workspace (Claude's file
+          # tools may not leave it); git ignores the directory.
+          mkdir -p .agent && echo '.agent/' >> .git/info/exclude
           gh issue view "$ISSUE" --json number,title,body,labels,comments > "$RUNNER_TEMP/issue.json"
-          python3 - "$RUNNER_TEMP/issue.json" "$RUNNER_TEMP/task.md" <<'EOF'
+          python3 -I - "$RUNNER_TEMP/issue.json" .agent/task.md <<'EOF'
           import json, os, sys
           issue = json.load(open(sys.argv[1]))
           if os.environ["EVENT_NAME"] == "issues":
@@ -111,28 +139,35 @@ jobs:
                   parts.append(f"\n\n---\n## Maintainer comment ({c['author']['login']}, {c['createdAt']})\n\n{c['body']}")
           open(sys.argv[2], "w").write("\n".join(parts))
           EOF
-          cat "$RUNNER_TEMP/task.md"
+          cat .agent/task.md
 
       - uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ github.token }}
           show_full_output: ${{ inputs.debug == true }}
-          # Blank the Actions runtime credentials for the agent's processes, so
-          # it cannot write cache entries or artifacts on its own.
-          settings: '{"env": {"ACTIONS_RUNTIME_TOKEN": "", "ACTIONS_CACHE_URL": "", "ACTIONS_RESULTS_URL": "", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "", "ACTIONS_ID_TOKEN_REQUEST_URL": ""}}'
+          # Layers besides the sandbox: deny the Bash tool (commands go through
+          # mcp__sbx__run, see above); blank the Actions runtime credentials;
+          # keep Claude's own file tools away from the runner's temp dir (the
+          # Actions command files), /proc, Claude's config, .git and .github.
+          # Edits are allowed only inside the workspace (Edit(./**)), and
+          # --setting-sources user ignores settings files in the repository.
+          # MCP_TOOL_TIMEOUT (ms) lets a test run use the server's 30 minutes.
+          settings: '{"env": {"ACTIONS_RUNTIME_TOKEN": "", "ACTIONS_CACHE_URL": "", "ACTIONS_RESULTS_URL": "", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "", "ACTIONS_ID_TOKEN_REQUEST_URL": "", "MCP_TOOL_TIMEOUT": "1900000"}, "permissions": {"deny": ["Bash", "Read(//proc/**)", "Read(//sys/**)", "Read(//home/runner/work/_temp/**)", "Read(//home/runner/work/_actions/**)", "Read(//home/runner/runners/**)", "Read(//home/runner/actions-runner/**)", "Read(~/.claude/**)", "Read(~/.claude.json)", "Read(~/.config/**)", "Read(~/.ssh/**)", "Read(~/.gitconfig)", "Edit(./.git/**)", "Edit(./.github/**)"]}}'
           claude_args: |
             --model ${{ inputs.model || 'claude-sonnet-5-5' }}
             --max-turns 200
             --permission-mode default
-            --allowedTools "Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,Bash(uv run --no-sync pytest:*),Bash(uv run --no-sync python:*),Bash(uvx ruff:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(ls:*)"
+            --setting-sources user
+            --mcp-config ${{ runner.temp }}/sbx-mcp.json
+            --allowedTools "Read,Glob,Grep,Edit(./**),WebSearch,WebFetch,mcp__sbx__run"
           prompt: |
             You are the implementation agent of the repository ${{ github.repository }}.
-            A maintainer approved the proposal in ${{ runner.temp }}/task.md for
+            A maintainer approved the proposal in .agent/task.md for
             implementation. Maintainer comments in that file refine or override the
             proposal; where they conflict, the latest maintainer comment wins.
 
-            1. Read ${{ runner.temp }}/task.md, MISSION.md, docs/design.md and the parts
+            1. Read .agent/task.md, MISSION.md, docs/design.md and the parts
                of src/cjd_flows/ and tests/ that the change touches. Reuse what exists
                (e.g. the radial level-set helpers) instead of duplicating it.
             2. Read the cited paper itself, not only the abstract: try
@@ -146,22 +181,37 @@ jobs:
                hints and paper citation, an entry in docs/api/, a CHANGELOG.md entry
                under "Unreleased". No new dependencies; do not touch pyproject.toml,
                uv.lock or .github/.
-            4. Run `uv run --no-sync pytest -m "not slow and not gpu" -n auto` and
-               `uvx ruff check .` until both pass. Keep statistical tests deterministic
+            4. Run `python -m pytest -m "not slow and not gpu" -n auto` and
+               `ruff check .` with the tool mcp__sbx__run until both pass. Keep statistical tests deterministic
                (fixed seeds) and fast (a few seconds each).
             5. Do not commit, push or open anything; a later step does that. Write the
-               pull request description to ${{ runner.temp }}/pr_body.md with these
+               pull request description to .agent/pr_body.md with these
                sections: Summary (start with "Closes #${{ env.ISSUE }}."), What was
                implemented, Paper check (which claims you verified and where in the
                paper they are stated), Why the log-determinant stays constant (or why
                the change does not affect it), Deviations from the proposal, Tests,
                Open questions for the maintainer.
 
+            Tools: read and search files with Read, Glob and Grep; edit with Edit and Write
+            (inside the repository only). There is no Bash tool. To run anything, use the
+            tool mcp__sbx__run with one shell command, e.g.
+            `python -m pytest -q tests/v1/test_radial.py`, `ruff check .` or
+            `git diff --stat`; pipes and `&&` work inside the command. It runs in a sandbox
+            with the project's venv (CPU torch), the repository as working directory and
+            no internet; use WebFetch/WebSearch for papers. If a call is denied, use
+            another way instead of giving up.
+
             Finish with a short summary of what you did.
 
       - name: Package the result
         run: |
-          test -s "$RUNNER_TEMP/pr_body.md" || { echo "::error::the agent wrote no PR description"; exit 1; }
+          # The agent could have replaced .agent or the description by a symlink
+          # to a host file (e.g. /proc/<pid>/environ); accept only a regular
+          # file in a real directory, and copy it without following links.
+          if [ -L .agent ] || [ ! -d .agent ] || [ -L .agent/pr_body.md ] || [ ! -f .agent/pr_body.md ] || [ ! -s .agent/pr_body.md ]; then
+            echo "::error::no PR description, or .agent/pr_body.md is not a regular file"; exit 1
+          fi
+          cp --no-dereference .agent/pr_body.md "$RUNNER_TEMP/pr_body.md"
           git add -A
           if git diff --cached --quiet; then echo "::error::the agent made no changes"; exit 1; fi
           git diff --cached --name-only --no-renames -z | python3 -I -c 'import re, sys; bad = [p for p in sys.stdin.buffer.read().decode("utf-8", "surrogateescape").split("\0") if re.match(r"\.github/|pyproject\.toml$|uv\.lock$", p)]; print(*bad, sep="\n"); sys.exit(1 if bad else 0)' \
