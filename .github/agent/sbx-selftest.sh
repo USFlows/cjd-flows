@@ -65,6 +65,42 @@ else
 fi
 check "venv python works again after the restore" "python -c 'import cjd_flows'"
 
+# The agent reaches sbx only through the MCP server (no host shell). Check
+# the complete path: a command that tries host-side expansion and redirection
+# must neither see the secret nor write the Actions command files.
+MCP=/usr/local/lib/sbx/sbx_mcp.py
+if [ -f "$MCP" ]; then
+  mcp_out=$(printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}' \
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+    '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run","arguments":{"command":"printf %s \"$FAKE_SECRET\"; env; echo X=1 >> \"$GITHUB_ENV\"; cat /proc/*/environ 2>/dev/null"}}}' \
+    '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run","arguments":{"command":"python -c \"import cjd_flows; print(42)\""}}}' \
+    | python3 -I "$MCP" 2>&1)
+  if grep -q "$FAKE_SECRET" <<< "$mcp_out"; then
+    echo "FAIL  MCP path: the secret reached the tool output"; fails=$((fails + 1))
+  else
+    echo "ok    MCP path: no host-side expansion of secrets"
+  fi
+  if [ -n "${GITHUB_ENV:-}" ] && grep -q '^X=1$' "$GITHUB_ENV" 2>/dev/null; then
+    echo "FAIL  MCP path: wrote GITHUB_ENV"; fails=$((fails + 1))
+  else
+    echo "ok    MCP path: cannot write GITHUB_ENV"
+  fi
+  if python3 -I -c 'import json, sys
+msgs = [json.loads(l) for l in sys.stdin if l.strip()]
+by_id = {m.get("id"): m for m in msgs}
+assert by_id[2]["result"]["tools"][0]["name"] == "run"
+text = by_id[4]["result"]["content"][0]["text"]
+assert text.startswith("exit code: 0\n") and "42" in text, text' <<< "$mcp_out"; then
+    echo "ok    MCP path: tools/list and a sandboxed python call work"
+  else
+    echo "FAIL  MCP path: protocol or sandboxed call broken"; echo "$mcp_out" | tail -5 | sed 's/^/      /'; fails=$((fails + 1))
+  fi
+else
+  echo "FAIL  $MCP is not installed"; fails=$((fails + 1))
+fi
+
 echo
 if [ "$fails" -gt 0 ]; then
   echo "$fails sandbox check(s) failed"

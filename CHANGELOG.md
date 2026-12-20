@@ -12,7 +12,10 @@ uses [semantic versioning](https://semver.org/).
   (`.github/agent/sbx`: no network, empty environment, hidden home and runner
   temp dir, read-only system and `.git`), self-tested before each run and
   weekly (`sandbox-selftest.yml`). Before, code the agent ran could read the
-  Claude token from the environment of the Claude process.
+  Claude token from the environment of the Claude process. The agent has no
+  Bash tool: it calls the sandbox through a small MCP server
+  (`.github/agent/sbx_mcp.py`) that passes the command to `sbx` without a
+  host shell, so no variable expansion or redirection happens outside.
 - Claude's file tools in the agent workflows are limited by permission rules
   (edits only in the workspace, no reads of `/proc`, the runner temp dir or
   Claude's config), and repository settings files are ignored

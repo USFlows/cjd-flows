@@ -16,6 +16,10 @@ sudo apt-get install -y -q bubblewrap
 # bwrap needs them.
 sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
 sudo install -o root -g root -m 755 "$ws/.github/agent/sbx" /usr/local/bin/sbx
+# The MCP server through which the agent calls sbx (no host shell, see
+# sbx_mcp.py); root-owned outside the workspace, like sbx itself.
+sudo install -d -o root -g root -m 755 /usr/local/lib/sbx
+sudo install -o root -g root -m 644 "$ws/.github/agent/sbx_mcp.py" /usr/local/lib/sbx/sbx_mcp.py
 
 # The venv's interpreter may live under $HOME (uv-managed Python, linked
 # through a version alias such as cpython-3.12-... -> cpython-3.12.14-...).
