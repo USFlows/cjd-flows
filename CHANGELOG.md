@@ -6,6 +6,16 @@ uses [semantic versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- `CITATION.cff` now describes the software itself: the library author
+  (Faried Abu Zaid) instead of the VeriFlow paper authors, and the docs URL
+  instead of the paper's DOI and URL. The paper stays the preferred citation
+  with all its authors.
+- Citation metadata (`CITATION.cff`, `CITATION.bib`, README, docs) spell the
+  surname correctly as "Abu Zaid" (given name "Faried"); the BibTeX key of the
+  VeriFlow paper is now `AbuZaid_Neider_Yalciner_2026`.
+
 ## [1.1.0] - 2026-12-18
 
 ### Added
