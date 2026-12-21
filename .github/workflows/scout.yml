@@ -18,7 +18,7 @@ name: Literature scout
 
 on:
   schedule:
-    - cron: "0 5 * * 1"  # Mondays 05:00 UTC
+    - cron: "17 5 * * 1"  # Mondays 05:17 UTC (off the full hour, which GitHub drops under load)
   workflow_dispatch:
     inputs:
       max_issues:
