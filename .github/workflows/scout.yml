@@ -1,4 +1,4 @@
-# Literature scout (issue #98): scans recent papers for techniques that fit
+# Literature scout (issue #98): scans the literature for techniques that fit
 # MISSION.md and files them as `proposal` issues. Runs weekly and on demand.
 #
 # Authentication: a Claude Pro OAuth token created with `claude setup-token`,
@@ -24,9 +24,9 @@ on:
       max_issues:
         description: "Maximum number of new proposal issues"
         default: "3"
-      weeks:
-        description: "How many weeks back to search"
-        default: "4"
+      recent_months:
+        description: "Work from the last N months is preferred (no hard cutoff)"
+        default: "12"
       debug:
         description: "Show the agent's full transcript in the log (public!)"
         type: boolean
@@ -76,8 +76,8 @@ jobs:
 
             1. Read MISSION.md, docs/design.md, the README and the module layout under
                src/cjd_flows/ to learn what the library contains and what it accepts.
-            2. Search the literature of the last ${{ inputs.weeks || '4' }} weeks (arXiv cs.LG and stat.ML,
-               OpenReview, proceedings of ICML, NeurIPS, ICLR, AISTATS, UAI) for techniques
+            2. Search the literature (arXiv cs.LG and stat.ML, OpenReview, proceedings of
+               ICML, NeurIPS, ICLR, AISTATS, UAI, AAAI, TMLR, JMLR) for techniques
                that are in scope: bijections with a constant Jacobian determinant (or one that
                can be constrained to be constant), conditioners suited to them, radial or
                norm-based base distributions, level-set methods, goodness-of-fit diagnostics
@@ -85,7 +85,21 @@ jobs:
                verification and others) that become exact, cheaper or certifiable when
                density level sets are pre-images of norm balls. For an application, say
                what tooling the library would provide and what the constant determinant
-               buys there. Older papers are fine if they are clearly missing from the library.
+               buys there.
+
+               There is no date cutoff: the library is young, and established techniques
+               that it lacks are as welcome as the newest ones. Rank candidates by
+               (a) fit and value for the library, then (b) peer review: work published at
+               a peer-reviewed venue (conference, journal, TMLR) over preprints; for a
+               preprint, check OpenReview or the authors' pages for a published version
+               and cite that if it exists, then (c) recency: work from the last
+               ${{ inputs.recent_months || '12' }} months over older work.
+
+               Search thoroughly before you decide. You have ample time and turns; do not
+               stop early to save them. Run at least 10 searches with varied terms that
+               cover each topic above, and look at OpenReview and the proceedings
+               directly, not only at arXiv. Follow the references and citations of
+               relevant papers you find.
             3. Drop everything that MISSION.md puts out of scope or that the library already
                implements. Check duplicates against all existing issues, open and closed:
                they are in .agent/issues.json (number, title, state, labels, body); search
@@ -106,13 +120,14 @@ jobs:
                shell and no other way to create issues. Use the sections of .github/ISSUE_TEMPLATE/proposal.yml as
                headings: Paper, Technique, Verified claims, Why it fits the mission, What it
                adds, Implementation sketch, Test plan. Argue concretely why the
-               log-determinant is constant. Cite the paper with a link. Follow the
+               log-determinant is constant. Cite the paper with a link and state its
+               venue and year, or that it is a preprint. Follow the
                attribution rules in MISSION.md.
             6. If nothing qualifies, write no file. Quality beats quantity; a wrong proposal
                costs the maintainer time.
 
-            Finish with a short summary of what you searched, what you filed and what you
-            rejected and why.
+            Finish with a short summary: every search query and source you used, what you
+            filed (with venue and year) and what you rejected and why.
 
       - name: Package the proposals
         run: |

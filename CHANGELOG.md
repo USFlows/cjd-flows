@@ -38,6 +38,11 @@ uses [semantic versioning](https://semver.org/).
   lines: appliedAI Institute for Europe gGmbH for code written before the move
   to the USFlows organization (March 2026), Faried Abu Zaid for code written
   since. The licence terms are unchanged.
+- The literature scout has no date cutoff any more: it ranks candidates by fit,
+  then peer-reviewed over preprint, then recency (input `recent_months`,
+  default 12, replaces `weeks`). It is asked to search thoroughly (at least
+  10 searches, OpenReview and proceedings) and to list its queries. It runs
+  Mondays at 05:17 UTC instead of the full hour.
 
 ## [1.1.0] - 2026-12-18
 
