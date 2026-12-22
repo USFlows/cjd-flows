@@ -40,6 +40,13 @@ for dir in "${binds[@]}"; do
     esac
   done
   case "$dir" in /|/home|/home/*/) echo "refusing to bind $dir" >&2; exit 1 ;; esac
+  # Nor one inside them (e.g. a Python installed to $RUNNER_TEMP by setup-uv
+  # >= 7): the bind would make that part of the hidden place visible.
+  for hidden in "${RUNNER_TEMP:-/nonexistent}" "$HOME/.claude" "$HOME/.config" "$HOME/.ssh"; do
+    case "$dir/" in
+      "$hidden"/*) echo "refusing to bind $dir: it lies inside $hidden (install Python elsewhere)" >&2; exit 1 ;;
+    esac
+  done
 done
 
 sudo install -d -o root -g root -m 755 /etc/sbx

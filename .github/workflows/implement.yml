@@ -92,7 +92,11 @@ jobs:
           enable-cache: false
 
       - name: Install (core dependencies, CPU torch)
+        # The venv's interpreter is bound read-only into the sandbox, so it must
+        # not live in the runner temp dir (setup-uv >= 7 installs Python to
+        # $RUNNER_TEMP/uv-python-dir); sbx-setup.sh refuses such a bind.
         run: |
+          export UV_PYTHON_INSTALL_DIR="$HOME/.local/share/uv/python"
           uv venv
           uv pip install -e . --group dev
 
