@@ -51,6 +51,10 @@ uses [semantic versioning](https://semver.org/).
 
 ### Changed
 
+- The `legacy` extra requires `pyro-ppl>=1.9.3`, the first release that works
+  with torch 2.16, and no longer caps torch below 2.16. Pyro's JIT features
+  are unavailable on torch 2.16; the legacy API does not use them.
+
 - `CITATION.cff` now describes the software itself: the library author
   (Faried Abu Zaid) instead of the VeriFlow paper authors, and the docs URL
   instead of the paper's DOI and URL. The paper stays the preferred citation
