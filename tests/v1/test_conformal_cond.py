@@ -414,10 +414,33 @@ def test_float32_volume_and_samples_stay_finite_for_large_q_and_small_radius():
     with torch.no_grad():
         qn.net.out.bias.copy_(torch.tensor([90.0 - math.log(D), 0.0, 0.0]))
     region = SuperLevelSetRegion(flow, fr, qn)
-    region.radius = torch.tensor(math.exp(-90.0), dtype=torch.float32)
+    region.log_radius = torch.tensor(-90.0, dtype=torch.float32)
     c = torch.full((4, 1), 0.5)
     lv = region.log_volume(c)
     assert torch.isfinite(lv).all()
     assert torch.allclose(lv, torch.full_like(lv, math.log(math.pi)), atol=1e-3)  # unit disk
     s = region.sample(200, c[:1])
     assert torch.isfinite(s).all() and float(s.norm(dim=1).max()) <= 1.0 + 1e-4
+
+
+# ---------------------------------------------------------------- review round 3
+def test_float32_calibration_in_log_space_agrees_with_geometry():
+    # With log q = 110, exp(log G - log q) underflowed to 0 in float32: the
+    # radius became 0, contains() accepted far points and the volume was -inf.
+    flow = _flow(coupling=False).float()
+    torch.manual_seed(0)
+    fr = MahalanobisFrontier(D, 1, hidden=(16,))
+    qn = QuantileNet(1, dim=D, hidden=(16,))
+    with torch.no_grad():
+        qn.net.out.bias.copy_(torch.tensor([110.0 - math.log(D), 0.0, 0.0]))
+    g = torch.Generator().manual_seed(3)
+    y = torch.randn(200, D, generator=g)
+    c = torch.rand(200, 1, generator=g)
+    region = SuperLevelSetRegion(flow, fr, qn, alpha=0.1).fit(y, c)
+    assert torch.isfinite(region.log_radius) and float(region.log_radius) < -100
+    inside = region.contains(y, c).float().mean()
+    assert 0.85 <= float(inside) <= 0.95
+    lv = region.log_volume(c[:3])
+    assert torch.isfinite(lv).all()
+    s = region.sample(300, c[:1])
+    assert torch.isfinite(s).all() and bool(region.contains(s, c[:1]).float().mean() > 0.99)

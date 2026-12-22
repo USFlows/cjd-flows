@@ -494,10 +494,17 @@ class SuperLevelSetRegion:
         alpha: miscoverage level in ``(0, 1)``.
         delta: ``None`` for marginal, a float in ``(0, 1)`` for PAC calibration.
 
+    Calibration and membership work on log-scores ``log G - log q``, so that
+    neither ``G / q`` nor ``q r̂`` has to be representable (float32 overflows
+    or underflows for extreme ``q``); the order, and with it the conformal
+    guarantee, is the same as for ``G / q``.
+
     Attributes:
-        radius: calibrated ``r̂`` (0-dim; ``inf`` if ``alpha`` is too small
-            for the calibration size) after :meth:`fit`.
-        scores: sorted calibration scores.
+        log_radius: calibrated ``log r̂`` (0-dim; ``inf`` if ``alpha`` is too
+            small for the calibration size, ``-inf`` if the threshold score is
+            0) after :meth:`fit`.
+        radius: ``exp(log_radius)`` (may under- or overflow; for display).
+        scores: sorted calibration log-scores.
         k: rank of the threshold score.
 
     Example:
@@ -523,17 +530,27 @@ class SuperLevelSetRegion:
         self.quantile_net = quantile_net
         self.alpha = alpha
         self.delta = delta
-        self.radius: Optional[Tensor] = None
+        self.log_radius: Optional[Tensor] = None
         self.scores: Optional[Tensor] = None
         self.k: Optional[int] = None
 
     def _eval(self):
         return _modes([self.flow, self.frontier, self.quantile_net], [False, False, False])
 
+    @property
+    def radius(self) -> Optional[Tensor]:
+        """``r̂ = exp(log_radius)`` (``None`` before :meth:`fit`)."""
+        return None if self.log_radius is None else torch.exp(self.log_radius)
+
+    @radius.setter
+    def radius(self, value: Optional[Tensor]) -> None:
+        self.log_radius = None if value is None else torch.log(torch.as_tensor(value))
+
     def _check_fitted(self) -> Tensor:
-        if self.radius is None:
+        """The calibrated ``log r̂``."""
+        if self.log_radius is None:
             raise RuntimeError("SuperLevelSetRegion is not fitted; call fit() first")
-        return self.radius
+        return self.log_radius
 
     def _check_y(self, y: Tensor) -> None:
         if y.dim() != 2 or y.shape[1] != self.dim:
@@ -541,10 +558,10 @@ class SuperLevelSetRegion:
 
     def _score_batch(self, y: Tensor, ctx: Tensor) -> Tensor:
         z = self.flow.transform(y, _flow_context(self.flow, ctx))
-        # No floor on G here (unlike in training): G = 0 must give the score 0,
-        # or the centre of the ellipsoid could fall outside a small region.
+        # Log-score log G - log q. No floor on G here (unlike in training):
+        # G = 0 must give -inf, or the centre could fall outside a small region.
         log_g = torch.log(self.frontier.score(z, ctx))
-        return torch.exp(log_g - self.quantile_net(ctx)[:, 1].to(y))
+        return log_g - self.quantile_net(ctx)[:, 1].to(y)
 
     @torch.no_grad()
     def _score(self, y: Tensor, context: Tensor, batch_size: int) -> Tensor:
@@ -574,20 +591,24 @@ class SuperLevelSetRegion:
         Returns:
             ``self``.
         """
-        s = self._score(y_cal, context_cal, batch_size)
+        s = self._score(y_cal, context_cal, batch_size)  # log-scores, same order as G / q
         self.scores = torch.sort(s).values
         self.k = conformal_index(s.numel(), self.alpha, self.delta)
-        self.radius = conformal_radius(s, self.alpha, self.delta)
+        self.log_radius = conformal_radius(s, self.alpha, self.delta)
         return self
 
     def score(self, y: Tensor, context: Tensor, batch_size: int = 4096) -> Tensor:
-        """Normalized scores ``G / q`` of shape ``(B,)``."""
+        """Normalized scores ``G / q`` of shape ``(B,)`` (``exp`` of the log-scores; may under- or overflow)."""
+        return torch.exp(self._score(y, context, batch_size))
+
+    def log_score(self, y: Tensor, context: Tensor, batch_size: int = 4096) -> Tensor:
+        """Log-scores ``log G - log q`` of shape ``(B,)``."""
         return self._score(y, context, batch_size)
 
     def contains(self, y: Tensor, context: Tensor, batch_size: int = 4096) -> Tensor:
-        """Boolean membership ``(B,)``: ``G(x, y) / q(x) <= r̂``."""
-        r = self._check_fitted()
-        return self._score(y, context, batch_size) <= r.to(y)
+        """Boolean membership ``(B,)``: ``log G(x, y) - log q(x) <= log r̂``."""
+        log_r = self._check_fitted()
+        return self._score(y, context, batch_size) <= log_r.to(y)
 
     @torch.no_grad()
     def log_volume(self, context: Tensor) -> Tensor:
@@ -602,7 +623,7 @@ class SuperLevelSetRegion:
             cd = self.frontier.context_dim
             ctx = _context_rows(context, _n_rows(context, cd), cd, ref)
             _, L = self.frontier.params(ctx)
-            log_q = self.quantile_net(ctx)[:, 1].to(L) + torch.log(r.to(L))
+            log_q = self.quantile_net(ctx)[:, 1].to(L) + r.to(L)
             return _log_volume(L, log_q, self.flow.log_abs_det())
 
     @torch.no_grad()
@@ -625,7 +646,7 @@ class SuperLevelSetRegion:
             ValueError: if the radius is infinite.
         """
         r = self._check_fitted()
-        if not torch.isfinite(r):
+        if bool(r == math.inf):
             raise ValueError("the region is unbounded (infinite radius); cannot sample uniformly")
         d = self.dim
         with self._eval():  # read the weights in eval mode (spectral norm would update buffers)
@@ -633,7 +654,7 @@ class SuperLevelSetRegion:
             ctx = _context_rows(context, n, self.frontier.context_dim, ref)
             mu, L = self.frontier.params(ctx)
             mu, L = mu.to(ref).expand(n, -1), L.to(ref).expand(n, -1, -1)
-            log_q = self.quantile_net(ctx)[:, 1].to(ref) + torch.log(r.to(ref))
+            log_q = self.quantile_net(ctx)[:, 1].to(ref) + r.to(ref)
             radius = torch.exp(0.5 * log_q)  # sqrt(q r̂) without forming q r̂
             u = sample_unit_sphere(n, (d,), 2.0, device=ref.device, dtype=ref.dtype)
             w = (radius * torch.rand(n, device=ref.device, dtype=ref.dtype) ** (1.0 / d)).unsqueeze(
