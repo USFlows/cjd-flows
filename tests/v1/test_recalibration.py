@@ -352,3 +352,56 @@ def test_training_mode_is_preserved_and_inputs_validated():
     bad[0, 0] = float("nan")
     with pytest.raises(ValueError):
         fit_latent_recalibration(flow, bad)
+
+
+# --------------------------------------------------------------------- review round 2
+def test_projection_keeps_positive_upper_tail_mass():
+    # Differencing cumulative sums near 1 erased the last segment masses, so the
+    # projected law lost its Gaussian tail and had an infinite NLL above it.
+    radii = torch.ones(200, dtype=torch.float64)
+    norm = TabulatedNorm.from_radii(radii, 3, bandwidth=0.05, n_knots=2048, project=True)
+    assert float(norm.masses[-1]) > 0 and norm._tau > 0
+    r_hi = torch.tensor([math.exp(float(norm.log_knots[-1]) + 0.1)], dtype=torch.float64)
+    assert torch.isfinite(norm.log_prob(r_hi)).all()
+
+
+def test_float32_module_keeps_float64_tables():
+    # float32 tables merged neighbouring log knots and broke the CDF.
+    radii = torch.tensor([100.0, 100.0 + 1e-5], dtype=torch.float64).repeat(500)
+    n64 = TabulatedNorm.from_radii(radii, 3)
+    n32 = TabulatedNorm.from_radii(radii, 3).to(torch.float32)
+    assert n32.log_knots.dtype == torch.float64
+    assert bool((n32.log_knots[1:] > n32.log_knots[:-1]).all())
+    r = torch.tensor([100.0, 100.0 + 1e-5], dtype=torch.float32)
+    c32 = n32.cdf(r)
+    assert c32.dtype == torch.float32
+    assert torch.allclose(c32.double(), n64.cdf(r.double()), atol=1e-6)
+    assert float(c32[1]) > 0.5
+
+
+def test_cdf_is_zero_at_non_positive_radii():
+    norm = TabulatedNorm(1, knots=torch.tensor([1.0]), masses=torch.tensor([1.0]), tilt=0.99).to(torch.float32)
+    out = norm.cdf(torch.tensor([0.0, -1.0, 1e-30]))
+    assert float(out[0]) == 0.0 and float(out[1]) == 0.0
+    assert float(out[2]) >= 0.0
+
+
+def test_diagnostics_and_wrapper_keep_mixed_training_modes():
+    flow = _gauss_flow(3)
+    flow.train()
+    flow.bijection.eval()  # deliberately mixed modes
+    x = _data(100, 3, 1.0, 40)
+    latent_norms(flow, x, batch_size=7)
+    latent_pit(flow, x)
+    assert flow.training and not flow.bijection.training
+    new = recalibrate_flow(flow, x)
+    assert new.training and not flow.bijection.training and not new.bijection.training
+
+
+def test_batches_are_moved_one_at_a_time():
+    # The input stays where it is; each batch is converted to the flow's dtype.
+    flow = _gauss_flow(3)
+    x = _data(50, 3, 1.0, 41, torch.float32)
+    norms = latent_norms(flow, x, batch_size=7)
+    assert norms.dtype == torch.float64 and x.dtype == torch.float32
+    assert torch.allclose(norms, latent_norms(flow, x.double(), batch_size=1000))

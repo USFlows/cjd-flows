@@ -76,6 +76,7 @@ __all__ = [
 ]
 
 _MASS_FLOOR = 1e-300
+_TABLES = ("log_knots", "masses", "cum", "log_q_end", "log_c")
 _SQRT2 = math.sqrt(2.0)
 
 
@@ -102,7 +103,9 @@ class TabulatedNorm(NormDistribution):
     ``cdf``, ``icdf`` and ``log_prob`` are exact for this definition and
     ``rsample`` inverts the CDF. The tables are buffers: there are no learnable
     parameters and no gradients (a post-hoc, calibration-set law). The tables
-    are stored in the module's floating dtype (float64 by default, use ``.to``).
+    always stay in float64 (``.to`` moves them to another device but keeps
+    their dtype; float32 could merge neighbouring knots and break the CDF);
+    the computations run in float64 and the results have the module's dtype.
 
     Strict monotonicity. :meth:`profile_is_monotone` returns ``True`` only if the
     profile is *strictly* decreasing (``tilt > 0`` and strictly decreasing
@@ -315,6 +318,21 @@ class TabulatedNorm(NormDistribution):
         return out
 
     # ------------------------------------------------------------- internals
+    def _apply(self, fn, recurse=True):
+        # The tables follow the device but stay float64 (see the class docstring).
+        tables = {k: self._buffers[k] for k in _TABLES if k in self._buffers}
+        super()._apply(fn, recurse)
+        for k, t in tables.items():
+            self._buffers[k] = t.to(device=self._ref.device)
+        return self
+
+    def _in(self, x: Tensor) -> Tensor:
+        """Input on the module's device, in float64 (keeps a float64 input exact)."""
+        x = torch.as_tensor(x)
+        if not x.is_floating_point():
+            x = x.to(self._ref.dtype)
+        return x.to(device=self._ref.device, dtype=torch.float64)
+
     @property
     def n_knots(self) -> int:
         return int(self.log_knots.numel())
@@ -332,28 +350,30 @@ class TabulatedNorm(NormDistribution):
     # ---------------------------------------------------------------- density
     def log_prob_log_radius(self, s: Tensor) -> Tensor:
         s = _tensor(s, self._ref)
-        flat = s.reshape(-1)
+        flat = self._in(s).reshape(-1)
         j = self._locate(flat)
         jc = j.clamp(max=self.n_knots - 1)
         inside = self.log_c[jc] + self._kappa * flat
         out = torch.where(j < self.n_knots, inside, self._tail_log_q(flat)) - self._log_z
-        return out.reshape(s.shape)
+        return out.reshape(s.shape).to(s.dtype)
 
     def log_profile_log_radius(self, s: Tensor, d: Optional[int] = None) -> Tensor:
         if d is not None and d != self.d:
             return super().log_profile_log_radius(s, d)
         # constant per segment for tilt = 0 *exactly* (no rounding noise from r-dependent terms)
         s = _tensor(s, self._ref)
-        flat = s.reshape(-1)
+        flat = self._in(s).reshape(-1)
         j = self._locate(flat)
         jc = j.clamp(max=self.n_knots - 1)
         inside = self.log_c[jc] - self.tilt * flat
         tail = self._tail_log_q(flat) - self.d * flat
         out = torch.where(j < self.n_knots, inside, tail) - self._log_z - self.log_dV
-        return out.reshape(s.shape)
+        return out.reshape(s.shape).to(s.dtype)
 
     def cdf(self, r: Tensor) -> Tensor:
-        s = safe_log(_tensor(r, self._ref))
+        r = _tensor(r, self._ref)
+        r64 = self._in(r)
+        s = safe_log(r64)
         flat = s.reshape(-1)
         m_knots, kappa = self.n_knots, self._kappa
         j = self._locate(flat)
@@ -371,11 +391,13 @@ class TabulatedNorm(NormDistribution):
         else:
             f_up = torch.ones_like(flat)
         out = torch.where(j < m_knots, f_seg, f_up) / math.exp(self._log_z)
-        return out.clamp(0.0, 1.0).reshape(s.shape)
+        # safe_log maps r <= 0 to a tiny positive radius; the CDF there is exactly 0
+        out = torch.where(r64.reshape(-1) > 0, out, torch.zeros_like(out))
+        return out.clamp(0.0, 1.0).reshape(r.shape).to(r.dtype)
 
     def icdf(self, q: Tensor) -> Tensor:
         q = _tensor(q, self._ref)
-        flat = q.reshape(-1).clamp(0.0, 1.0)
+        flat = self._in(q).reshape(-1).clamp(0.0, 1.0)
         m_knots, kappa = self.n_knots, self._kappa
         qz = flat * math.exp(self._log_z)
         j = torch.searchsorted(self.cum, qz.contiguous(), right=True).clamp(max=m_knots - 1)
@@ -394,7 +416,7 @@ class TabulatedNorm(NormDistribution):
             pt = ((qz - 1.0) / self._tau).clamp(0.0, top)
             s_tail = self.log_knots[-1] + self.tail_scale * _SQRT2 * torch.erfinv(pt)
             s_seg = torch.where(qz <= 1.0, s_seg, s_tail)
-        return torch.exp(s_seg).reshape(q.shape)
+        return torch.exp(s_seg).reshape(q.shape).to(q.dtype)
 
     def rsample(self, sample_shape=()) -> Tensor:
         """Samples by CDF inversion (no gradient: the tables are fixed)."""
@@ -426,11 +448,22 @@ def _concave_majorant(log_knots: Tensor, masses: Tensor, kappa: float) -> Tuple[
         The indices of the retained knots and the masses of the merged segments.
     """
     s = log_knots.tolist()
-    cum = torch.cumsum(masses / masses.sum(), 0).tolist()
+    mass = (masses / masses.sum()).to(torch.float64)
+    cum = torch.cumsum(mass, 0).tolist()
+    # survival sums sf[k] = sum(mass[k:]); masses of segments near the top are
+    # differenced on them (no cancellation of small upper-tail masses near 1)
+    sf = (torch.flip(torch.cumsum(torch.flip(mass, [0]), 0), [0]).tolist()) + [0.0]
     n = len(s)
 
+    def seg_mass(i: int, j: int) -> float:
+        """Mass of the knots ``i+1 .. j`` (``i = -1``: from the start)."""
+        lo = cum[i] if i >= 0 else 0.0
+        if lo <= 0.5:
+            return cum[j] - lo
+        return sf[i + 1] - sf[j + 1]
+
     def log_slope(i: int, j: int) -> float:
-        df = cum[j] - (cum[i] if i >= 0 else 0.0)
+        df = seg_mass(i, j)
         if df <= 0.0:
             return -math.inf
         out = math.log(df) - kappa * s[j]
@@ -444,8 +477,9 @@ def _concave_majorant(log_knots: Tensor, masses: Tensor, kappa: float) -> Tuple[
             stack.pop()
         stack.append(j)
     keep = stack[1:]
-    f = torch.tensor([cum[i] for i in keep], dtype=torch.float64)
-    m = torch.cat([f[:1], f[1:] - f[:-1]]).clamp_min(0.0)
+    m = torch.tensor(
+        [seg_mass(keep[k - 1] if k > 0 else -1, keep[k]) for k in range(len(keep))], dtype=torch.float64
+    ).clamp_min(0.0)
     if not float(m.sum()) > 0:
         raise ValueError("projection produced an empty law")
     return keep, m
@@ -484,7 +518,7 @@ def _expand_context(flow: Flow, context: Optional[Tensor], n: int, ref: Tensor) 
         return None
     if flow.context_dim == 0:
         raise ValueError("context was given, but the flow has context_dim=0")
-    c = torch.as_tensor(context).detach().to(device=ref.device, dtype=ref.dtype)
+    c = torch.as_tensor(context).detach()  # stays on its device; batches are moved one at a time
     if c.dim() == 0:
         c = c.reshape(1)
     if c.dim() == 1:
@@ -500,14 +534,15 @@ def _expand_context(flow: Flow, context: Optional[Tensor], n: int, ref: Tensor) 
 
 @contextmanager
 def _inference(flow: Flow) -> Iterator[None]:
-    """Eval mode without gradients; the previous training mode is restored."""
-    was_training = flow.training
+    """Eval mode without gradients; the previous mode of *every* submodule is restored."""
+    saved = [(m, m.training) for m in flow.modules()]
     flow.eval()
     try:
         with torch.no_grad():
             yield
     finally:
-        flow.train(was_training)
+        for m, mode in saved:
+            m.training = mode
 
 
 def _batches(
@@ -516,10 +551,11 @@ def _batches(
     if int(batch_size) < 1:
         raise ValueError("batch_size must be >= 1")
     ref = flow._ref()
-    x = _check_data(flow, x).detach().to(device=ref.device, dtype=ref.dtype)
+    x = _check_data(flow, x).detach()  # not moved as a whole: only one batch at a time is on the device
     ctx = _expand_context(flow, context, x.shape[0], ref)
+    kw = dict(device=ref.device, dtype=ref.dtype)
     for i in range(0, x.shape[0], int(batch_size)):
-        yield x[i : i + batch_size], None if ctx is None else ctx[i : i + batch_size]
+        yield x[i : i + batch_size].to(**kw), None if ctx is None else ctx[i : i + batch_size].to(**kw)
 
 
 def _norm_cdf_fn(base: RadialBase | StandardNormal) -> Callable[[Tensor], Tensor]:
@@ -700,7 +736,9 @@ def recalibrate_flow(flow: Flow, x_cal: Tensor, context: Optional[Tensor] = None
         default_context=flow.default_context,
         event_shape=flow.event_shape,
     )
-    new.train(flow.training)
+    # Only the wrapper's own flag: train() would recurse into the bijection,
+    # which is shared with ``flow`` and may have deliberately mixed modes.
+    new.training = flow.training
     return new
 
 
