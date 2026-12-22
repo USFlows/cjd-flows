@@ -239,7 +239,6 @@ eval = [
 ]
 legacy = [
     { name = "pyro-ppl" },
-    { name = "torch" },
 ]
 onnx = [
     { name = "onnx" },
@@ -273,14 +272,13 @@ requires-dist = [
     { name = "onnxruntime", marker = "extra == 'onnx'", specifier = ">=1.17" },
     { name = "onnxscript", marker = "extra == 'onnx'", specifier = ">=0.1" },
     { name = "pandas", marker = "extra == 'tabular'", specifier = ">=2.2" },
-    { name = "pyro-ppl", marker = "extra == 'legacy'", specifier = ">=1.9" },
+    { name = "pyro-ppl", marker = "extra == 'legacy'", specifier = ">=1.9.3" },
     { name = "scikit-learn", marker = "extra == 'eval'", specifier = ">=1.4" },
     { name = "scipy", marker = "extra == 'eval'", specifier = ">=1.11" },
     { name = "sphinx", marker = "extra == 'docs'", specifier = ">=7" },
     { name = "sphinx-autodoc-typehints", marker = "extra == 'docs'" },
     { name = "sphinx-copybutton", marker = "extra == 'docs'" },
     { name = "torch", specifier = ">=2.2" },
-    { name = "torch", marker = "extra == 'legacy'", specifier = "<2.16" },
     { name = "torchvision", marker = "extra == 'vision'", specifier = ">=0.17" },
 ]
 provides-extras = ["legacy", "onnx", "eval", "vision", "tabular", "docs"]
@@ -2026,7 +2024,7 @@ wheels = [
 
 [[package]]
 name = "pyro-ppl"
-version = "1.9.2"
+version = "1.9.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
@@ -2036,9 +2034,9 @@ dependencies = [
     { name = "torch" },
     { name = "tqdm" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/be/7c/e140e52537016af9d9f3d9cd3fc4e0bdfed8ff670985e1326d3ee21010c2/pyro_ppl-1.9.2.tar.gz", hash = "sha256:e4a4b089023777c0bc98c01db4c6ed5e39a1001985ebccfe210dc545bf5b24dd", size = 573958, upload-time = "2026-10-03T18:23:46.639Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/8a/14/71fc92c5ee95b64ab317fe86df56008194dd02b80d93fc08575eb191f944/pyro_ppl-1.9.3.tar.gz", hash = "sha256:716decb35fb402ea18bfce02e3ef8986adc970d5ab5e0db1fe1d5ffa61d1fbbf", size = 581507, upload-time = "2026-12-22T04:57:04.416Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/45/65/bc5253ac2542e25fac17f7ede4946f9f70f5b415fe788f49c3d31e548a58/pyro_ppl-1.9.2-py3-none-any.whl", hash = "sha256:4fa9a96e1af113a8b2bdf5d54299f6a86b05aa6f1be1761f520a7114c186902a", size = 760692, upload-time = "2026-10-03T18:23:45.434Z" },
+    { url = "https://files.pythonhosted.org/packages/0a/ef/b432aa5f1ccc1bdd01508053a81fba35d4c09c0f3269eec68694078d01fc/pyro_ppl-1.9.3-py3-none-any.whl", hash = "sha256:eb07fab688c3cfe0a84ca1336479e90e8b4f5e427fea182e2a12ce4e1953ebca", size = 761264, upload-time = "2026-12-22T04:57:03.104Z" },
 ]
 
 [[package]]
