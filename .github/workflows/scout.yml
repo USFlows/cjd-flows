@@ -44,7 +44,7 @@ jobs:
       contents: read
       issues: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: develop  # the code as it is now, not as of the last release
           persist-credentials: false
@@ -146,7 +146,7 @@ jobs:
           done
           ls -l "$RUNNER_TEMP/out"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: proposals
           path: ${{ runner.temp }}/out/
@@ -164,7 +164,7 @@ jobs:
       GH_REPO: ${{ github.repository }}
       MAX_ISSUES: ${{ inputs.max_issues || '3' }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         continue-on-error: true  # no artifact when the scout proposed nothing
         with:
           name: proposals
