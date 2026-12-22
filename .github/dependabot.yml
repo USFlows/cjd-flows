@@ -1,0 +1,28 @@
+# Dependabot version updates: weekly PRs against develop for the uv lock file
+# and for the versions of the GitHub Actions used in the workflows. Security
+# updates come from the same configuration as soon as a patched version exists.
+# Dependabot is not GitHub Actions, so the organization's ban on Actions
+# creating pull requests does not apply.
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    target-branch: "develop"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    groups:
+      # one PR for all minor/patch updates instead of one per package
+      minor-and-patch:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    target-branch: "develop"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    groups:
+      actions:
+        patterns: ["*"]
