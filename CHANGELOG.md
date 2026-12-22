@@ -6,6 +6,17 @@ uses [semantic versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **Context-dependent super-level-set regions** (`cjd_flows.conformal_cond`,
+  Super-Level-Set Regression, arXiv:2605.06210): `MahalanobisFrontier`
+  (`G = ||L(x)(f(y; x) - mu(x))||^2`, zero-initialised so `G = ||z||^2`),
+  `QuantileNet` (non-crossing quantiles of `log G`), `fit_super_level_set`
+  (alternating pinball and windowed volume steps, with the Jacobian term),
+  `frontier_log_volume` (exact volume) and `SuperLevelSetRegion` (marginal or
+  PAC conformal calibration of `G/q`, `contains`, `log_volume(context)`,
+  uniform `sample`). Vector data only; no union of regions yet.
+
 ### Security
 
 - The implementation agent runs every command in a bubblewrap sandbox
