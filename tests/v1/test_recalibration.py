@@ -405,3 +405,43 @@ def test_batches_are_moved_one_at_a_time():
     norms = latent_norms(flow, x, batch_size=7)
     assert norms.dtype == torch.float64 and x.dtype == torch.float32
     assert torch.allclose(norms, latent_norms(flow, x.double(), batch_size=1000))
+
+
+# --------------------------------------------------------------------- review round 3
+def test_load_state_dict_refreshes_derived_values():
+    # Loading replaced the tables but kept the destination's tail mass, strictness and bounds.
+    src = TabulatedNorm(
+        3, knots=torch.tensor([0.5, 1.0, 2.0]), masses=torch.tensor([0.2, 0.5, 0.3]), tilt=0.1, tail_scale=0.3
+    )
+    dst = TabulatedNorm(3, knots=torch.tensor([0.4, 0.9, 1.5]), masses=torch.tensor([0.6, 0.3, 0.1]))
+    dst.load_state_dict(src.state_dict())
+    r = torch.tensor([0.3, 0.7, 1.5, 2.5, 4.0], dtype=torch.float64)
+    for f in ("cdf", "log_prob", "log_profile"):
+        assert torch.allclose(getattr(dst, f)(r), getattr(src, f)(r)), f
+    assert dst.tilt == src.tilt and dst.tail_scale == src.tail_scale
+    assert dst.profile_is_monotone() == src.profile_is_monotone()
+    assert dst.log_radius_bounds() == src.log_radius_bounds()
+    assert dst.n_knots == 3
+
+
+def test_recalibrated_flow_survives_save_and_load(tmp_path):
+    from cjd_flows import io
+
+    flow = _gauss_flow(3)
+    new = recalibrate_flow(flow, _data(400, 3, 1.4, 50))
+    other = recalibrate_flow(flow, _data(400, 3, 0.7, 51))  # same shapes, different law
+    path = tmp_path / "rec.pt"
+    io.save(new, path)
+    loaded = io.load(path, model=other)
+    x = _data(20, 3, 1.0, 52)
+    assert torch.allclose(loaded.log_prob(x), new.log_prob(x))
+
+
+def test_float32_radius_is_located_in_float64():
+    # A float32 log of the radius could land beyond the last knot (infinite NLL).
+    norm = TabulatedNorm(
+        3, knots=torch.tensor([99.99999, 100.000001], dtype=torch.float64), masses=torch.tensor([0.0, 1.0])
+    ).to(torch.float32)
+    r = torch.tensor([100.0], dtype=torch.float32)
+    assert torch.isfinite(norm.log_prob(r)).all() and torch.isfinite(norm.log_profile(r)).all()
+    assert norm.log_prob(r).dtype == torch.float32

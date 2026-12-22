@@ -76,7 +76,7 @@ __all__ = [
 ]
 
 _MASS_FLOOR = 1e-300
-_TABLES = ("log_knots", "masses", "cum", "log_q_end", "log_c")
+_TABLES = ("log_knots", "masses", "cum", "log_q_end", "log_c", "tilt_", "tail_scale_")
 _SQRT2 = math.sqrt(2.0)
 
 
@@ -161,8 +161,38 @@ class TabulatedNorm(NormDistribution):
         if r.numel() > 1 and not bool((r[1:] > r[:-1]).all()):
             raise ValueError("knots must be strictly increasing")
         m = self._masses_from(r.numel(), cdf, masses)
+        f64 = dict(dtype=torch.float64)
+        # tilt and tail scale are buffers too, so a loaded state dict carries them
+        self.register_buffer("tilt_", torch.tensor(tilt, **f64))
+        self.register_buffer("tail_scale_", torch.tensor(tail_scale, **f64))
+        self._set_tables(r.log(), m)
+        self.projection_error = 0.0
+        self.to(torch.float64)
+        # load_state_dict replaces the buffers; the derived values must follow them
+        self.register_load_state_dict_post_hook(lambda module, _keys: module._refresh())
 
-        s = r.log()
+    @property
+    def tilt(self) -> float:
+        return float(self.tilt_)
+
+    @property
+    def tail_scale(self) -> float:
+        return float(self.tail_scale_)
+
+    def _refresh(self) -> None:
+        """Recomputes every derived table and value from ``log_knots``, ``masses``, tilt and tail scale."""
+        tilt = self.tilt
+        if not (math.isfinite(tilt) and 0.0 <= tilt < self.d):
+            raise ValueError(f"loaded tilt {tilt} is invalid for d={self.d}")
+        dev = self.log_knots.device
+        s = self.log_knots.detach().to(device="cpu", dtype=torch.float64)
+        m = self.masses.detach().to(device="cpu", dtype=torch.float64)
+        self._set_tables(s, m)
+        for k in _TABLES:
+            self._buffers[k] = self._buffers[k].to(device=dev)
+
+    def _set_tables(self, s: Tensor, m: Tensor) -> None:
+        tilt, tail_scale = self.tilt, self.tail_scale
         kappa = float(self.d) - tilt
         delta = torch.cat([torch.full((1,), math.inf, dtype=torch.float64), s[1:] - s[:-1]])
         log_den = torch.log(-torch.expm1(-kappa * delta))  # 0 for the first segment (delta = inf)
@@ -183,15 +213,11 @@ class TabulatedNorm(NormDistribution):
         self.register_buffer("cum", torch.cumsum(m, 0))
         self.register_buffer("log_q_end", big_a)
         self.register_buffer("log_c", big_c)
-        self.tilt = tilt
-        self.tail_scale = tail_scale
         self._kappa = kappa
         self._tau = tau
         self._log_z = math.log1p(tau)
         self._strict = strict
         self._lo, self._hi = lo, hi
-        self.projection_error = 0.0
-        self.to(torch.float64)
 
     @staticmethod
     def _masses_from(n: int, cdf: Optional[Tensor], masses: Optional[Tensor]) -> Tensor:
@@ -350,25 +376,40 @@ class TabulatedNorm(NormDistribution):
     # ---------------------------------------------------------------- density
     def log_prob_log_radius(self, s: Tensor) -> Tensor:
         s = _tensor(s, self._ref)
-        flat = self._in(s).reshape(-1)
+        return self._log_prob_s64(self._in(s).reshape(-1)).reshape(s.shape).to(s.dtype)
+
+    def _log_prob_s64(self, flat: Tensor) -> Tensor:
+        """Log-density of ``log R`` for a flat float64 tensor (float64 result)."""
         j = self._locate(flat)
         jc = j.clamp(max=self.n_knots - 1)
         inside = self.log_c[jc] + self._kappa * flat
-        out = torch.where(j < self.n_knots, inside, self._tail_log_q(flat)) - self._log_z
-        return out.reshape(s.shape).to(s.dtype)
+        return torch.where(j < self.n_knots, inside, self._tail_log_q(flat)) - self._log_z
 
     def log_profile_log_radius(self, s: Tensor, d: Optional[int] = None) -> Tensor:
         if d is not None and d != self.d:
             return super().log_profile_log_radius(s, d)
         # constant per segment for tilt = 0 *exactly* (no rounding noise from r-dependent terms)
         s = _tensor(s, self._ref)
-        flat = self._in(s).reshape(-1)
+        return self._log_profile_s64(self._in(s).reshape(-1)).reshape(s.shape).to(s.dtype)
+
+    def _log_profile_s64(self, flat: Tensor) -> Tensor:
+        """``log h(e^s)`` for a flat float64 tensor (float64 result)."""
         j = self._locate(flat)
         jc = j.clamp(max=self.n_knots - 1)
         inside = self.log_c[jc] - self.tilt * flat
         tail = self._tail_log_q(flat) - self.d * flat
-        out = torch.where(j < self.n_knots, inside, tail) - self._log_z - self.log_dV
-        return out.reshape(s.shape).to(s.dtype)
+        return torch.where(j < self.n_knots, inside, tail) - self._log_z - self.log_dV
+
+    def log_prob(self, r: Tensor) -> Tensor:
+        # log r in float64: a float32 log could put a radius into the wrong segment
+        r = _tensor(r, self._ref)
+        flat = safe_log(self._in(r)).reshape(-1)
+        return (self._log_prob_s64(flat) - flat).reshape(r.shape).to(r.dtype)
+
+    def log_profile(self, r: Tensor) -> Tensor:
+        r = _tensor(r, self._ref)
+        flat = safe_log(self._in(r)).reshape(-1)
+        return self._log_profile_s64(flat).reshape(r.shape).to(r.dtype)
 
     def cdf(self, r: Tensor) -> Tensor:
         r = _tensor(r, self._ref)
