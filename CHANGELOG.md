@@ -43,6 +43,9 @@ uses [semantic versioning](https://semver.org/).
   default 12, replaces `weeks`). It is asked to search thoroughly (at least
   10 searches, OpenReview and proceedings) and to list its queries. It runs
   Mondays at 05:17 UTC instead of the full hour.
+- Dependabot opens weekly update PRs against `develop` for `uv.lock` (minor and
+  patch updates grouped) and for the GitHub Actions versions
+  (`.github/dependabot.yml`).
 
 ## [1.1.0] - 2026-12-18
 
