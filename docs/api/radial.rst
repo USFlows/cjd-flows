@@ -21,6 +21,11 @@ Level sets
 
 .. automodule:: cjd_flows.radial.levelsets
 
+Latent calibration and recalibration
+------------------------------------
+
+.. automodule:: cjd_flows.radial.recalibration
+
 Geometry
 --------
 

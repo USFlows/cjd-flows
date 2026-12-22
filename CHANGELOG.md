@@ -25,6 +25,19 @@ uses [semantic versioning](https://semver.org/).
   without the agent files them; it no longer has `id-token: write` or
   persisted checkout credentials.
 
+### Added
+
+- Latent calibration error and radial latent recalibration (Dheur & Ben Taieb,
+  NeurIPS 2025, arXiv:2505.16636) in `cjd_flows.radial.recalibration`:
+  `latent_norms`, `latent_pit`, `latent_ece` (L-ECE), `fit_latent_recalibration`
+  (new `RadialBase` with a `TabulatedNorm` fitted to the calibration norms),
+  `recalibrate_flow` (same bijection, so the log-determinant is unchanged),
+  `recalibration_report` (before/after L-ECE, KS, NLL), and `TabulatedNorm`
+  (KDE in `log r` with tails, log-domain tables that also work for `d` in the
+  hundreds, optional projection onto strictly decreasing profiles via a concave
+  majorant). Only for strictly decreasing profiles do latent and HDR calibration
+  coincide.
+
 ### Changed
 
 - `CITATION.cff` now describes the software itself: the library author

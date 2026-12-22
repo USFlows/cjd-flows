@@ -37,7 +37,7 @@ See `src/cjd_flows/core.py`:
 | `bijections/autoregressive.py` | Autoregressive layers with det = 1: MADE shifts (vectors), causal convolutions, causal transformer over tokens |
 | `bijections/reshape.py` | Squeeze (space-to-depth), Haar wavelet (orthonormal), Patchify |
 | `conditioners.py` | `MLP`, `ConvNet` (gated, residual, ND), `MADE`, `JetConditioner` (ViT); optional spectral norm; zero-init output |
-| `radial/` | Lp-radial base distributions with learnable 1-D norm distributions (`norms.py`), geometry (`geometry.py`), `RadialBase` (`base.py`), multi-centre radial mixtures, level-set / HDR utilities (`levelsets.py`) |
+| `radial/` | Lp-radial base distributions with learnable 1-D norm distributions (`norms.py`), geometry (`geometry.py`), `RadialBase` (`base.py`), multi-centre radial mixtures, level-set / HDR utilities (`levelsets.py`), latent calibration error and radial recalibration (`recalibration.py`) |
 | `train.py` | `fit()` trainer: DataLoader, AdamW + warmup + cosine, EMA, grad clip, validation + early stopping, optional soft training / noise augmentation, AMP |
 | `data/` | Preprocessing (uniform dequantization, affine scaling, bpd), toy 2-D datasets, MAF tabular benchmarks, image datasets |
 | `scores.py` | Anomaly / OOD scores (NLL, latent norm, typicality, HDR p-value) and metrics (AUROC, AUPR, FPR@95) |
