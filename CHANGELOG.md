@@ -70,6 +70,10 @@ uses [semantic versioning](https://semver.org/).
 - Dependabot opens weekly update PRs against `develop` for `uv.lock` (minor and
   patch updates grouped) and for the GitHub Actions versions
   (`.github/dependabot.yml`).
+- The agent workflows install the venv's Python outside the runner temp dir
+  (setup-uv 7 puts it into `$RUNNER_TEMP`, which the sandbox hides), and
+  `sbx-setup.sh` refuses to bind any directory inside the runner temp dir or
+  `~/.claude`, `~/.config`, `~/.ssh`.
 
 ## [1.1.0] - 2026-12-18
 
