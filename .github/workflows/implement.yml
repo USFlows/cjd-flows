@@ -66,7 +66,7 @@ jobs:
       # No id-token: the explicit github_token input makes OIDC unnecessary,
       # and an OIDC identity could be exchanged for a write-capable app token.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: develop  # agent work builds on develop, never on main
           persist-credentials: false
@@ -84,7 +84,7 @@ jobs:
         # would turn them into LFS pointers or refuse them.
         run: echo '* -filter' >> .git/info/attributes
 
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
           # No cache: the agent could poison it before the post-job upload, and
@@ -224,7 +224,7 @@ jobs:
           git diff --cached --binary > "$RUNNER_TEMP/agent.patch"
           mkdir -p "$RUNNER_TEMP/out" && cp "$RUNNER_TEMP/agent.patch" "$RUNNER_TEMP/pr_body.md" "$RUNNER_TEMP/out/"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: agent-result
           path: ${{ runner.temp }}/out/
@@ -247,7 +247,7 @@ jobs:
           BASE_SHA: ${{ needs.implement.outputs.base_sha }}
         run: '[[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid base commit: $BASE_SHA"; exit 1; }'
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.implement.outputs.base_sha }}  # the commit the agent worked on (from develop)
 
@@ -257,7 +257,7 @@ jobs:
         # would turn them into LFS pointers or refuse them.
         run: echo '* -filter' >> .git/info/attributes
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: agent-result
           path: ${{ runner.temp }}/out
