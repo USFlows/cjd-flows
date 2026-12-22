@@ -503,7 +503,6 @@ class SuperLevelSetRegion:
         log_radius: calibrated ``log r̂`` (0-dim; ``inf`` if ``alpha`` is too
             small for the calibration size, ``-inf`` if the threshold score is
             0) after :meth:`fit`.
-        radius: ``exp(log_radius)`` (may under- or overflow; for display).
         scores: sorted calibration log-scores.
         k: rank of the threshold score.
 
