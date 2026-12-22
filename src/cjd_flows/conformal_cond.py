@@ -241,7 +241,14 @@ class MahalanobisFrontier(nn.Module):
         return torch.diagonal(L, dim1=-2, dim2=-1).log().sum(-1)
 
     def score(self, z: Tensor, context: Tensor) -> Tensor:
-        """Frontier values ``G`` of shape ``(B,)``.
+        """Frontier values ``G`` of shape ``(B,)``; see :meth:`score_and_log_det`."""
+        return self.score_and_log_det(z, context)[0]
+
+    def score_and_log_det(self, z: Tensor, context: Tensor) -> Tuple[Tensor, Tensor]:
+        """Frontier values ``G`` and ``log det L(x)``, both of shape ``(B,)``.
+
+        Both come from one evaluation of the MLP, so with dropout they use the
+        same sampled ``(mu, L)``.
 
         Args:
             z: latent codes ``(B, dim)``.
@@ -256,7 +263,8 @@ class MahalanobisFrontier(nn.Module):
         ctx = _context_rows(context, z.shape[0], self.context_dim, self._ref())
         mu, L = self.params(ctx)
         w = torch.einsum("bij,bj->bi", L.to(z), z - mu.to(z))
-        return w.square().sum(-1)
+        log_det = torch.diagonal(L, dim1=-2, dim2=-1).log().sum(-1).to(z)
+        return w.square().sum(-1), log_det
 
 
 class QuantileNet(nn.Module):
@@ -337,9 +345,15 @@ def frontier_log_volume(L: Tensor, q: Tensor, log_abs_det: Tensor | float = 0.0)
     q = torch.as_tensor(q).to(L)
     if bool((q < 0).any()):
         raise ValueError("q must be non-negative")
+    return _log_volume(L, torch.log(q), log_abs_det)
+
+
+def _log_volume(L: Tensor, log_q: Tensor, log_abs_det: Tensor | float) -> Tensor:
+    """:func:`frontier_log_volume` from ``log q`` (no overflow of ``q`` in float32)."""
     d = L.shape[-1]
+    diag = torch.diagonal(L, dim1=-2, dim2=-1)
     ld = torch.as_tensor(log_abs_det).to(L)
-    return log_unit_ball_volume(d, 2.0) + 0.5 * d * torch.log(q) - diag.log().sum(-1) - ld
+    return log_unit_ball_volume(d, 2.0) + 0.5 * d * log_q.to(L) - diag.log().sum(-1) - ld
 
 
 # -------------------------------------------------------------------- training
@@ -442,8 +456,9 @@ def fit_super_level_set(
             else:
                 with torch.no_grad():
                     z = flow.transform(yb, fc)
-            log_g = torch.log(frontier.score(z, cb).clamp_min(1e-30))
-            vol = 0.5 * d * log_g - frontier.log_det_L(cb).to(y)
+            g, log_det_l = frontier.score_and_log_det(z, cb)  # one (mu, L) for both terms
+            log_g = torch.log(g.clamp_min(1e-30))
+            vol = 0.5 * d * log_g - log_det_l
             if train_flow:
                 vol = vol - flow.log_abs_det().to(y)
             if step < warmup_steps:
@@ -526,7 +541,9 @@ class SuperLevelSetRegion:
 
     def _score_batch(self, y: Tensor, ctx: Tensor) -> Tensor:
         z = self.flow.transform(y, _flow_context(self.flow, ctx))
-        log_g = torch.log(self.frontier.score(z, ctx).clamp_min(1e-30))
+        # No floor on G here (unlike in training): G = 0 must give the score 0,
+        # or the centre of the ellipsoid could fall outside a small region.
+        log_g = torch.log(self.frontier.score(z, ctx))
         return torch.exp(log_g - self.quantile_net(ctx)[:, 1].to(y))
 
     @torch.no_grad()
@@ -580,13 +597,13 @@ class SuperLevelSetRegion:
         radius is infinite. A single shared context row gives one value.
         """
         r = self._check_fitted()
-        ref = self.frontier._ref()
-        with self._eval():
+        with self._eval():  # read the weights in eval mode (spectral norm would update buffers)
+            ref = self.frontier._ref()
             cd = self.frontier.context_dim
             ctx = _context_rows(context, _n_rows(context, cd), cd, ref)
             _, L = self.frontier.params(ctx)
-            q = torch.exp(self.quantile_net(ctx)[:, 1].to(L)) * r.to(L)
-            return frontier_log_volume(L, q, self.flow.log_abs_det())
+            log_q = self.quantile_net(ctx)[:, 1].to(L) + torch.log(r.to(L))
+            return _log_volume(L, log_q, self.flow.log_abs_det())
 
     @torch.no_grad()
     def sample(self, n: int, context: Tensor) -> Tensor:
@@ -610,13 +627,14 @@ class SuperLevelSetRegion:
         r = self._check_fitted()
         if not torch.isfinite(r):
             raise ValueError("the region is unbounded (infinite radius); cannot sample uniformly")
-        ref = self.flow._ref()
         d = self.dim
-        with self._eval():
+        with self._eval():  # read the weights in eval mode (spectral norm would update buffers)
+            ref = self.flow._ref()
             ctx = _context_rows(context, n, self.frontier.context_dim, ref)
             mu, L = self.frontier.params(ctx)
             mu, L = mu.to(ref).expand(n, -1), L.to(ref).expand(n, -1, -1)
-            radius = torch.sqrt(torch.exp(self.quantile_net(ctx)[:, 1].to(ref)) * r.to(ref))
+            log_q = self.quantile_net(ctx)[:, 1].to(ref) + torch.log(r.to(ref))
+            radius = torch.exp(0.5 * log_q)  # sqrt(q r̂) without forming q r̂
             u = sample_unit_sphere(n, (d,), 2.0, device=ref.device, dtype=ref.dtype)
             w = (radius * torch.rand(n, device=ref.device, dtype=ref.dtype) ** (1.0 / d)).unsqueeze(
                 -1

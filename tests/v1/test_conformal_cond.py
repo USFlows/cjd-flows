@@ -349,3 +349,75 @@ def test_fit_argument_validation():
         SuperLevelSetRegion(flow, fr, qn, alpha=1.5)
     with pytest.raises(ValueError, match="rows"):
         fit_super_level_set(flow, fr, qn, y, c[:5], steps=1)
+
+
+# ---------------------------------------------------------------- review round 2
+def test_volume_step_uses_one_frontier_evaluation(monkeypatch):
+    # With dropout, score and log det L must come from the same sampled (mu, L).
+    torch.manual_seed(0)
+    fr = MahalanobisFrontier(D, 1, hidden=(16,), dropout=0.5).double()
+    nn.init.normal_(fr.net.out.weight, std=0.5)
+    fr.train()
+    calls = []
+    orig = fr.params
+    monkeypatch.setattr(fr, "params", lambda ctx: calls.append(1) or orig(ctx))
+    z, c = _data(32, 1)
+    g, log_det = fr.score_and_log_det(z, c)
+    assert len(calls) == 1
+    # recompute both from the dropout mask that was used: same seed, one call
+    torch.manual_seed(5)
+    g1, ld1 = fr.score_and_log_det(z, c)
+    torch.manual_seed(5)
+    mu, L = orig(c)
+    w = torch.einsum("bij,bj->bi", L, z - mu)
+    assert torch.allclose(g1, w.square().sum(-1))
+    assert torch.allclose(ld1, torch.diagonal(L, dim1=-2, dim2=-1).log().sum(-1))
+
+
+def test_centre_is_contained_when_calibrated_on_centres():
+    # A floor on G at inference made the region reject its own centre.
+    flow = _flow(coupling=False)
+    fr, qn = _nets()
+    _, c = _data(50, 2)
+    y0 = torch.zeros(50, D, dtype=torch.float64)  # mu = 0 at init: every point is a centre
+    region = SuperLevelSetRegion(flow, fr, qn, alpha=0.1).fit(y0, c)
+    assert float(region.radius) == 0.0
+    with torch.no_grad():
+        qn.net.out.bias.copy_(torch.tensor([-5.0, 0.0, 0.0], dtype=torch.float64))  # other q
+    assert bool(region.contains(y0, c).all())
+
+
+def test_log_volume_does_not_change_a_spectral_norm_frontier():
+    flow = _flow(coupling=False)
+    torch.manual_seed(0)
+    fr = MahalanobisFrontier(D, 1, hidden=(16,), spectral_norm=True).double()
+    qn = QuantileNet(1, dim=D, hidden=(16,)).double()
+    y, c = _data(100, 3)
+    fr.train()
+    region = SuperLevelSetRegion(flow, fr, qn).fit(y, c)
+    before = {k: v.clone() for k, v in fr.state_dict().items()}
+    s0 = region.score(y, c)
+    region.log_volume(c)
+    region.sample(5, c[:1])
+    after = fr.state_dict()
+    assert all(torch.equal(before[k], after[k]) for k in before)
+    assert torch.equal(s0, region.score(y, c))
+    assert fr.training
+
+
+def test_float32_volume_and_samples_stay_finite_for_large_q_and_small_radius():
+    # q = exp(90) overflows float32, but q * r̂ ~ 1 describes a bounded region.
+    flow = _flow(coupling=False).float()
+    torch.manual_seed(0)
+    fr = MahalanobisFrontier(D, 1, hidden=(16,))
+    qn = QuantileNet(1, dim=D, hidden=(16,))
+    with torch.no_grad():
+        qn.net.out.bias.copy_(torch.tensor([90.0 - math.log(D), 0.0, 0.0]))
+    region = SuperLevelSetRegion(flow, fr, qn)
+    region.radius = torch.tensor(math.exp(-90.0), dtype=torch.float32)
+    c = torch.full((4, 1), 0.5)
+    lv = region.log_volume(c)
+    assert torch.isfinite(lv).all()
+    assert torch.allclose(lv, torch.full_like(lv, math.log(math.pi)), atol=1e-3)  # unit disk
+    s = region.sample(200, c[:1])
+    assert torch.isfinite(s).all() and float(s.norm(dim=1).max()) <= 1.0 + 1e-4
