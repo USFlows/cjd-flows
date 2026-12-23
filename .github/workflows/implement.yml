@@ -179,11 +179,8 @@ jobs:
           # The agent's only way to run commands: the sbx MCP server, started
           # with an empty environment.
           printf '%s\n' '{"mcpServers": {"sbx": {"command": "/usr/bin/env", "args": ["-i", "/usr/bin/python3", "-I", "/usr/local/lib/sbx/sbx_mcp.py"]}}}' > "$RUNNER_TEMP/sbx-mcp.json"
-          # The agents' files live in .agent/ inside the workspace (Claude's file
-          # tools may not leave it); git ignores the directory. The review
-          # checklist is taken from develop (the PR branch may be older).
-          mkdir -p .agent && echo '.agent/' >> .git/info/exclude
-          cp .github/agent/review-checklist.md .agent/checklist.md
+          # The review checklist as of develop (the PR branch may be older).
+          cp .github/agent/review-checklist.md "$RUNNER_TEMP/checklist.md"
 
       - name: Switch to the PR branch (revision mode)
         if: steps.plan.outputs.mode == 'revision'
@@ -194,6 +191,19 @@ jobs:
         run: |
           git checkout -q --detach "$HEAD_SHA"
           git log --oneline -1
+
+      - name: Create the agent directory
+        # The agents' files live in .agent/ inside the workspace (Claude's file
+        # tools may not leave it); git ignores the directory. Created only now,
+        # after the checkout, and only if the checked-out tree has no .agent of
+        # its own (a tracked .agent could hold symlinks that redirect the host
+        # steps' writes below).
+        run: |
+          if [ -e .agent ] || [ -L .agent ] || [ -n "$(git ls-files .agent)" ]; then
+            echo "::error::the checked-out tree contains .agent; remove it from the branch"; exit 1
+          fi
+          mkdir .agent && echo '.agent/' >> .git/info/exclude
+          cp "$RUNNER_TEMP/checklist.md" .agent/checklist.md
 
       - name: Record the base commit
         # Set before the agent runs; the publish job checks out exactly this
@@ -452,12 +462,13 @@ jobs:
           # mcp__sbx__run can write to the workspace.
           git write-tree > "$RUNNER_TEMP/pre_review_tree"
           git reset -q
-          # Likewise for .agent/ (ignored by git): description, reply, task,
-          # findings and checklist are restored after the review.
-          rm -rf "$RUNNER_TEMP/agent_snapshot"
-          cp -a .agent "$RUNNER_TEMP/agent_snapshot"
           rm -f .agent/review.md .agent/change.diff
           cp "$RUNNER_TEMP/change.diff" .agent/change.diff
+          # Likewise for .agent/ (ignored by git): description, reply, task,
+          # findings and checklist are restored after the review. Taken after
+          # the old report is removed, so no stale review.md comes back.
+          rm -rf "$RUNNER_TEMP/agent_snapshot"
+          cp -a .agent "$RUNNER_TEMP/agent_snapshot"
 
       - name: "Agent: internal review"
         uses: anthropics/claude-code-action@v1
@@ -518,6 +529,7 @@ jobs:
           if [ ! -L .agent ] && [ -d .agent ] && [ -f .agent/review.md ] && [ ! -L .agent/review.md ]; then cp --no-dereference .agent/review.md "$RUNNER_TEMP/review_raw.md"; fi
           rm -rf .agent
           cp -a "$RUNNER_TEMP/agent_snapshot" .agent
+          rm -f .agent/review.md
           if [ -f "$RUNNER_TEMP/review_raw.md" ]; then cp "$RUNNER_TEMP/review_raw.md" .agent/review.md; fi
           tree=$(cat "$RUNNER_TEMP/pre_review_tree")
           git add -A
@@ -609,7 +621,7 @@ jobs:
             fi
             echo "::error::the agent made no changes"; exit 1
           fi
-          git diff --cached --name-only --no-renames -z | python3 -I -c 'import re, sys; bad = [p for p in sys.stdin.buffer.read().decode("utf-8", "surrogateescape").split("\0") if re.match(r"\.github/|\.claude/|\.mcp\.json$|pyproject\.toml$|uv\.lock$", p)]; print(*bad, sep="\n"); sys.exit(1 if bad else 0)' \
+          git diff --cached --name-only --no-renames -z | python3 -I -c 'import re, sys; bad = [p for p in sys.stdin.buffer.read().decode("utf-8", "surrogateescape").split("\0") if re.match(r"\.github/|\.agent/|\.claude/|\.mcp\.json$|pyproject\.toml$|uv\.lock$", p)]; print(*bad, sep="\n"); sys.exit(1 if bad else 0)' \
             || { echo "::error::the agent changed files it must not touch (listed above)"; exit 1; }
           git diff --cached --stat
           git diff --cached --binary > "$RUNNER_TEMP/out/agent.patch"
@@ -676,7 +688,7 @@ jobs:
           git switch -c "$branch"
           git apply --index "$RUNNER_TEMP/out/agent.patch"
           # Check again here: the agent's runner could have altered the first check.
-          git diff --cached --name-only --no-renames -z | python3 -I -c 'import re, sys; bad = [p for p in sys.stdin.buffer.read().decode("utf-8", "surrogateescape").split("\0") if re.match(r"\.github/|\.claude/|\.mcp\.json$|pyproject\.toml$|uv\.lock$", p)]; print(*bad, sep="\n"); sys.exit(1 if bad else 0)' \
+          git diff --cached --name-only --no-renames -z | python3 -I -c 'import re, sys; bad = [p for p in sys.stdin.buffer.read().decode("utf-8", "surrogateescape").split("\0") if re.match(r"\.github/|\.agent/|\.claude/|\.mcp\.json$|pyproject\.toml$|uv\.lock$", p)]; print(*bad, sep="\n"); sys.exit(1 if bad else 0)' \
             || { echo "::error::the patch changes files the agent must not touch (listed above)"; exit 1; }
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
