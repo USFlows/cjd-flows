@@ -8,6 +8,23 @@ uses [semantic versioning](https://semver.org/).
 
 ### Added
 
+- **Certified Lipschitz conditioner** (`LipschitzMLP` and `SandwichLayer` in
+  `cjd_flows.conditioners`, Wang and Manchester, ICML 2023,
+  arXiv:2301.11526): sandwich layers
+  `h -> sqrt(2) A^T Psi act(sqrt(2) Psi^{-1} B h + b)` with a Cayley
+  parameterization, 1-Lipschitz for all parameter values (activations
+  slope-restricted in `[0, 1]`: ReLU, LeakyReLU, tanh, ELU). The network is
+  `gamma`-Lipschitz in the joint input `(x, context)` by construction
+  (`gamma` in `[1e-6, 100]`, so that couplings stay invertible in float32;
+  stored in the state_dict); the output gain `tanh(theta)` is zero at
+  initialization (identity couplings) and bounded by 1, and
+  `lipschitz_upper_bound` returns `gamma * |gain|`. Additive couplings with
+  this conditioner are `(1 + gamma)`-bi-Lipschitz with log-determinant 0.
+  `to_sequential()` materializes the equivalent `nn.Linear` / activation
+  stack (piecewise affine with ReLU) for verification; `freeze()` /
+  `freeze_conditioners` give solve-free copies, which `to_onnx` (with
+  `freeze_linear=True`, the default) uses so flows with this conditioner
+  can be exported.
 - **Circulant-diagonal channel mixing** (`CirculantDiagonalLinear` in
   `cjd_flows.bijections.linear`, CDFlow, Feng and Liao, NeurIPS 2025,
   arXiv:2510.25323): `W = D_1 C_2 D_3 ... D_{2m-1}` with `m` diagonal and

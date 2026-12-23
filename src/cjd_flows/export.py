@@ -48,8 +48,9 @@ class _Wrapper(nn.Module):
         self.with_context = with_context
         # Optionally replace the channel-linear layers by frozen matrices (their
         # parametrizations use triangular solves / matrix exponentials / inverses
-        # that ONNX cannot express, at least in the inverse direction).
-        self.bijection = _freeze_linear(flow.bijection) if freeze_linear else flow.bijection
+        # that ONNX cannot express, at least in the inverse direction), and the
+        # Cayley-parameterized LipschitzMLP conditioners by solve-free snapshots.
+        self.bijection = _freeze(flow.bijection) if freeze_linear else flow.bijection
 
     def _ctx(self, t: Tensor, context: Optional[Tensor]) -> Optional[Tensor]:
         if self.flow.context_dim == 0:
@@ -68,11 +69,12 @@ class _Wrapper(nn.Module):
         return self.bijection.inverse(t, ctx)
 
 
-def _freeze_linear(bijection: nn.Module) -> nn.Module:
+def _freeze(bijection: nn.Module) -> nn.Module:
     from cjd_flows.bijections.linear import merge_linear
+    from cjd_flows.conditioners import freeze_conditioners
 
     with torch.no_grad():
-        return merge_linear(bijection, min_group=1)
+        return freeze_conditioners(merge_linear(bijection, min_group=1))
 
 
 def export_module(
@@ -85,7 +87,9 @@ def export_module(
         mode: one of :data:`MODES`.
         with_context: add a ``context`` input (default: iff ``flow.context_dim > 0``).
         freeze_linear: replace (runs of) channel-linear layers by frozen
-            :class:`~cjd_flows.bijections.AffineFromMatrix` layers (see :func:`to_onnx`).
+            :class:`~cjd_flows.bijections.AffineFromMatrix` layers and
+            :class:`~cjd_flows.conditioners.LipschitzMLP` conditioners by frozen
+            snapshots (see :func:`to_onnx`).
     """
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}")
@@ -135,7 +139,11 @@ def to_onnx(
             :func:`~cjd_flows.bijections.merge_linear` (consecutive ones are
             merged). Required for parametrizations that ONNX cannot express,
             e.g. the triangular solves of ``LULinear.inverse`` or the Cayley
-            map of ``OrthogonalLinear``.
+            map of ``OrthogonalLinear``. Also replaces every
+            :class:`~cjd_flows.conditioners.LipschitzMLP` conditioner (whose
+            sandwich layers solve linear systems at every call) by its
+            solve-free :meth:`~cjd_flows.conditioners.LipschitzMLP.freeze`
+            snapshot, on a copy; ``flow`` itself is not modified.
 
     Returns:
         The path of the written file.

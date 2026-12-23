@@ -12,7 +12,7 @@ SMT/MILP verification of the resulting flow requires. Dropout is ignored for
 this flag since it is the identity in evaluation mode.
 
 Context handling:
-    * :class:`MLP` and :class:`MADE`: the context vector is concatenated to the
+    * :class:`MLP`, :class:`LipschitzMLP` and :class:`MADE`: the context vector is concatenated to the
       input (``MADE``: added through an unmasked linear map, so every output
       may depend on it).
     * :class:`ConvNet`: the context is broadcast over space and appended as
@@ -27,6 +27,7 @@ mixed in one flow).
 
 from __future__ import annotations
 
+import copy
 import math
 from typing import Iterable, Optional, Sequence, Tuple, Union
 
@@ -38,6 +39,10 @@ from torch.nn.utils.parametrizations import spectral_norm as _spectral_norm
 
 __all__ = [
     "MLP",
+    "LipschitzMLP",
+    "FrozenLipschitzMLP",
+    "SandwichLayer",
+    "freeze_conditioners",
     "ConvNet",
     "MADE",
     "JetConditioner",
@@ -152,7 +157,10 @@ def lipschitz_upper_bound(module: nn.Module) -> float:
     """Upper bound on the Lipschitz constant (w.r.t. the l2 norm) of a conditioner.
 
     Supported: :class:`MLP` and :class:`ConvNet` without normalization layers
-    and without gating. The bound is the product of per-layer bounds, where a
+    and without gating, and :class:`LipschitzMLP`, whose bound is the
+    certified ``gamma * |gain|`` (Wang & Manchester, ICML 2023) and holds for
+    every activation it accepts. For :class:`MLP` / :class:`ConvNet` the bound
+    is the product of per-layer bounds, where a
     residual block ``h -> P h + W act(h)`` contributes ``L_P + L_act * L_W``
     (``L_P = 1`` for the identity skip, i.e. ``1 + L`` per residual block).
     Linear layer norms are computed exactly (SVD of the *effective*, possibly
@@ -165,7 +173,7 @@ def lipschitz_upper_bound(module: nn.Module) -> float:
     activation's maximal slope is used (e.g. 1.13 for GELU).
 
     Args:
-        module: an :class:`MLP` or :class:`ConvNet`.
+        module: an :class:`MLP`, :class:`ConvNet` or :class:`LipschitzMLP`.
 
     Returns:
         The bound as a Python float (``inf`` if the activation's Lipschitz constant is unknown).
@@ -308,6 +316,434 @@ class MLP(nn.Module):
         if isinstance(self.out_gain, _ZeroGain):
             bound *= abs(float(self.out_gain.gain.detach()))
         return bound
+
+
+# --------------------------------------------------------------------------- Sandwich (LBDN)
+# Activations that satisfy Assumption 2.1 of Wang & Manchester (2023): piecewise
+# differentiable and slope-restricted in [0, 1]. Name -> (factory, piecewise affine).
+_SANDWICH_ACTIVATIONS = {
+    "relu": (nn.ReLU, True),
+    "leaky_relu": (lambda: nn.LeakyReLU(0.01), True),
+    "tanh": (nn.Tanh, False),
+    "elu": (nn.ELU, False),  # slope exp(x) in (0, 1] for x < 0, 1 for x > 0 (alpha = 1)
+}
+
+# Upper end chosen from float32 working precision: an additive coupling with this
+# conditioner has condition number <= (1 + gamma)^2 ~ 1e4 at gamma = 100, the limit
+# for accurate float32 round trips (review checklist, "Invertible at working precision").
+_GAMMA_RANGE = (1e-6, 1e2)
+
+
+def _check_gamma(gamma) -> float:
+    try:
+        gamma = float(gamma)
+    except (TypeError, ValueError) as err:
+        raise ValueError(f"gamma must be a number, got {gamma!r}") from err
+    lo, hi = _GAMMA_RANGE
+    if not (math.isfinite(gamma) and lo <= gamma <= hi):
+        raise ValueError(f"gamma must be finite and in [{lo:g}, {hi:g}], got {gamma}")
+    return gamma
+
+
+def _sandwich_activation(activation: Union[str, nn.Module]) -> Tuple[nn.Module, bool]:
+    """Returns ``(module, piecewise_affine)`` for an activation slope-restricted in ``[0, 1]``."""
+    if isinstance(activation, nn.Module):
+        if isinstance(activation, nn.ReLU):
+            return activation, True
+        if isinstance(activation, nn.LeakyReLU) and 0.0 <= activation.negative_slope <= 1.0:
+            return activation, True
+        if isinstance(activation, nn.Tanh):
+            return activation, False
+        if isinstance(activation, nn.ELU) and 0.0 <= activation.alpha <= 1.0:
+            return activation, False
+        raise ValueError(
+            f"{type(activation).__name__} is not known to be slope-restricted in [0, 1] "
+            "(Assumption 2.1 of Wang & Manchester, 2023); use ReLU, LeakyReLU(0 <= slope <= 1), Tanh or ELU(alpha <= 1)"
+        )
+    key = str(activation).lower()
+    if key not in _SANDWICH_ACTIVATIONS:
+        raise ValueError(
+            f"Activation '{activation}' is not allowed in a sandwich layer; choose from {sorted(_SANDWICH_ACTIVATIONS)} "
+            "(slope-restricted in [0, 1])"
+        )
+    factory, pa = _SANDWICH_ACTIVATIONS[key]
+    return factory(), pa
+
+
+def _cayley(X: Tensor, Y: Tensor) -> Tuple[Tensor, Tensor]:
+    """Cayley transform of Wang & Manchester (2023), Eqs. 6-7.
+
+    ``[A^T; B^T] = [(I + Z)^{-1} (I - Z); -2 Y (I + Z)^{-1}]`` with
+    ``Z = X - X^T + Y^T Y``. The stacked matrix has orthonormal columns, so
+    ``A A^T + B B^T = I``. ``I + Z`` is always invertible: its symmetric part
+    ``I + Y^T Y`` is positive definite, hence every singular value of ``I + Z``
+    is at least 1 and the solves are well conditioned in any precision.
+
+    Args:
+        X: ``(m, m)`` free matrix.
+        Y: ``(n, m)`` free matrix.
+
+    Returns:
+        ``(A, B)`` with ``A`` of shape ``(m, m)`` and ``B`` of shape ``(m, n)``.
+    """
+    m = X.shape[0]
+    eye = torch.eye(m, dtype=X.dtype, device=X.device)
+    Z = X - X.T + Y.T @ Y
+    M = eye + Z
+    A_t = torch.linalg.solve(M, eye - Z)  # (I + Z)^{-1} (I - Z)
+    B = -2.0 * torch.linalg.solve(M.T, Y.T)  # B = (-2 Y (I + Z)^{-1})^T = -2 (I + Z)^{-T} Y^T
+    return A_t.T, B
+
+
+def _cayley_init(n_in: int, n_out: int) -> Tuple[Tensor, Tensor]:
+    """Initial free parameters ``X (n_out, n_out)``, ``Y (n_in, n_out)`` (nn.Linear-style uniform)."""
+    w = torch.empty(n_out, n_out + n_in)
+    nn.init.kaiming_uniform_(w, a=math.sqrt(5))
+    w = w.T  # (n_out + n_in, n_out), split as in the authors' reference code
+    return w[:n_out].clone(), w[n_out:].clone()
+
+
+class SandwichLayer(nn.Module):
+    """1-Lipschitz sandwich layer (Wang & Manchester, ICML 2023, Eq. 10).
+
+    ``h_out = sqrt(2) A^T Psi act(sqrt(2) Psi^{-1} B h_in + b)`` with
+    ``Psi = diag(exp(d))`` and ``[A^T; B^T] = Cayley([X; Y])`` (Eqs. 6-7). By
+    Theorem 3.2 of the paper the layer is 1-Lipschitz in the l2 norm for
+    **every** value of the free parameters ``X, Y, d, b``, provided the
+    activation is slope-restricted in ``[0, 1]`` (Assumption 2.1). No
+    projection, clipping or power iteration is involved; the weights are
+    recomputed from the free parameters at every call (no cache).
+
+    With ReLU / LeakyReLU the layer is ``affine -> act -> linear`` and thus
+    piecewise affine; :meth:`weights` returns the equivalent dense weights.
+
+    Numerics: ``Psi`` enters as ``exp(d)`` and ``exp(-d)``. The bound holds for
+    all finite results, but ``|d|`` above about 88 (float32) or 709 (float64)
+    overflows; this only happens if training diverges.
+
+    Reference:
+        R. Wang and I. R. Manchester. Direct Parameterization of
+        Lipschitz-Bounded Deep Networks. ICML 2023, PMLR 202:36093-36110.
+        arXiv:2301.11526.
+
+    Args:
+        in_features: input width ``n_in``.
+        out_features: output (and hidden) width ``n_out``.
+        activation: ``"relu"`` (default), ``"leaky_relu"``, ``"tanh"``,
+            ``"elu"`` or a module of one of these types (LeakyReLU slope and
+            ELU ``alpha`` in ``[0, 1]``).
+
+    Raises:
+        ValueError: for non-positive widths or an activation that is not
+            slope-restricted in ``[0, 1]``.
+    """
+
+    def __init__(self, in_features: int, out_features: int, activation: Union[str, nn.Module] = "relu"):
+        super().__init__()
+        if int(in_features) <= 0 or int(out_features) <= 0:
+            raise ValueError("in_features and out_features must be positive")
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.act, self.piecewise_affine = _sandwich_activation(activation)
+        X, Y = _cayley_init(self.in_features, self.out_features)
+        self.X = nn.Parameter(X)
+        self.Y = nn.Parameter(Y)
+        self.d = nn.Parameter(torch.zeros(self.out_features))
+        bound = 1.0 / math.sqrt(self.in_features)
+        self.b = nn.Parameter(torch.empty(self.out_features).uniform_(-bound, bound))
+
+    def weights(self) -> Tuple[Tensor, Tensor, Tensor]:
+        """Equivalent weights of the layer (Eq. 8 of the paper, split per layer).
+
+        Returns:
+            ``(W_in, b, W_out)`` such that the layer equals
+            ``h -> W_out @ act(W_in @ h + b)``: ``W_in = sqrt(2) Psi^{-1} B``
+            of shape ``(n_out, n_in)``, the bias ``b`` and
+            ``W_out = sqrt(2) A^T Psi`` of shape ``(n_out, n_out)``. They are
+            differentiable functions of the free parameters.
+        """
+        A, B = _cayley(self.X, self.Y)
+        s2 = math.sqrt(2.0)
+        W_in = s2 * torch.exp(-self.d)[:, None] * B
+        W_out = s2 * A.T * torch.exp(self.d)[None, :]
+        return W_in, self.b, W_out
+
+    def forward(self, h: Tensor) -> Tensor:
+        """Applies the layer to ``h`` of shape ``(B, in_features)``."""
+        W_in, b, W_out = self.weights()
+        return F.linear(self.act(F.linear(h, W_in, b)), W_out)
+
+
+class _TanhGain(nn.Module):
+    """Scalar gain ``tanh(theta)``, zero at initialization and always in ``(-1, 1)``."""
+
+    def __init__(self):
+        super().__init__()
+        self.theta = nn.Parameter(torch.zeros(()))
+
+    def value(self) -> Tensor:
+        return torch.tanh(self.theta)
+
+
+class LipschitzMLP(nn.Module):
+    """MLP conditioner with a certified Lipschitz bound ``gamma`` (sandwich layers).
+
+    Direct parameterization of Wang & Manchester (ICML 2023, Eq. 9):
+
+    ``h_0 = sqrt(gamma) [x, context]``,
+    ``h_{k+1} = SandwichLayer_k(h_k)`` for every hidden width,
+    ``y = g * sqrt(gamma) B_L h_L + b_L``,
+
+    where ``B_L`` is the lower block of a Cayley transform (``||B_L||_2 <= 1``)
+    and ``g = tanh(theta)`` is a scalar gain, initialized to zero. Each
+    sandwich layer is 1-Lipschitz (Theorem 3.2), so the network is
+    ``gamma * |g| <= gamma`` Lipschitz in the l2 norm of the joint input
+    ``(x, context)`` -- hence also in ``x`` alone -- for **all** parameter
+    values, during and after training. :func:`lipschitz_upper_bound` returns
+    ``gamma * |g|``.
+
+    Zero initialization: ``g = 0`` and ``b_L = 0``, so the output is exactly
+    zero and every coupling built on the network starts as the identity. The
+    gain replaces the zero-initialized output matrix (a Cayley-parameterized
+    zero matrix does not exist), like the gain of spectrally normalized
+    :class:`MLP` outputs, but is bounded by 1 by construction.
+
+    Consequences for additive couplings ``y = x + t(x_a)`` with this
+    conditioner ``t`` (``MaskedAdditiveCoupling``, ``SplitAdditiveCoupling``):
+    forward and inverse are both ``(1 + gamma)``-Lipschitz, so the coupling is
+    bi-Lipschitz with ``||x - x'|| / (1 + gamma) <= ||f(x) - f(x')|| <= (1 + gamma) ||x - x'||``
+    and its condition number is at most ``(1 + gamma)^2``. The default
+    ``gamma = 1`` gives at most 4; the largest allowed ``gamma = 100`` gives
+    about ``1e4``, the limit of accurate float32 round trips (hence the range).
+    The log-determinant of the coupling stays 0: the conditioner only
+    produces the shift.
+
+    With ReLU / LeakyReLU the network is piecewise affine; :meth:`to_sequential`
+    materializes the equivalent ``nn.Linear`` / activation stack (Eq. 8) for
+    verification tools. The forward pass itself solves linear systems (Cayley
+    transform) and is not ONNX-exportable; :func:`cjd_flows.export.to_onnx`
+    therefore replaces it by :meth:`freeze` (see :func:`freeze_conditioners`).
+
+    ``gamma`` is stored in the state_dict (buffer ``gamma_``, float64), so
+    loading a checkpoint restores the function and the certified bound.
+
+    Reference:
+        R. Wang and I. R. Manchester. Direct Parameterization of
+        Lipschitz-Bounded Deep Networks. ICML 2023, PMLR 202:36093-36110.
+        arXiv:2301.11526.
+
+    Args:
+        in_features: input size (int) or event shape (flattened).
+        out_features: output size (int) or event shape (reshaped).
+        hidden: hidden widths (non-empty); one sandwich layer per width.
+        gamma: Lipschitz bound of the network, in ``[1e-6, 100]``.
+        activation: activation slope-restricted in ``[0, 1]`` (see
+            :class:`SandwichLayer`).
+        context_dim: size of the context vector (concatenated to the input).
+
+    Raises:
+        ValueError: for an invalid ``gamma`` (non-finite, non-positive or
+            outside ``[1e-6, 100]``, also when loaded from a state_dict), empty or non-positive ``hidden`` or a
+            disallowed activation.
+    """
+
+    def __init__(
+        self,
+        in_features: ShapeLike,
+        out_features: ShapeLike,
+        hidden: Sequence[int] = (256, 256),
+        gamma: float = 1.0,
+        activation: Union[str, nn.Module] = "relu",
+        context_dim: int = 0,
+    ):
+        super().__init__()
+        hidden = tuple(int(h) for h in hidden)
+        if len(hidden) == 0 or any(h <= 0 for h in hidden):
+            raise ValueError("hidden must be a non-empty sequence of positive ints")
+        gamma = _check_gamma(gamma)
+        if int(context_dim) < 0:
+            raise ValueError("context_dim must be non-negative")
+        self.in_shape = _as_shape(in_features)
+        self.out_shape = _as_shape(out_features)
+        self.in_features = math.prod(self.in_shape)
+        self.out_features = math.prod(self.out_shape)
+        self.context_dim = int(context_dim)
+        # gamma is part of the state_dict (it defines the function and the certified
+        # bound); the float64 buffer is the stored value, ``_gamma`` its Python mirror.
+        self.register_buffer("gamma_", torch.tensor(gamma, dtype=torch.float64))
+        self._gamma = gamma
+        self.register_load_state_dict_pre_hook(LipschitzMLP._load_gamma)
+
+        widths = (self.in_features + self.context_dim,) + hidden
+        # Share one activation module (stateless) between all layers.
+        act, pa = _sandwich_activation(activation)
+        self.piecewise_affine = bool(pa)
+        self.layers = nn.ModuleList(SandwichLayer(widths[i], widths[i + 1], act) for i in range(len(hidden)))
+        X, Y = _cayley_init(hidden[-1], self.out_features)
+        self.out_X = nn.Parameter(X)
+        self.out_Y = nn.Parameter(Y)
+        self.out_bias = nn.Parameter(torch.zeros(self.out_features))
+        self.out_gain = _TanhGain()
+
+    @property
+    def gamma(self) -> float:
+        """Lipschitz bound of the network (stored in the state_dict as ``gamma_``)."""
+        return self._gamma
+
+    @staticmethod
+    def _load_gamma(module, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+        """Adopts (and validates) the ``gamma`` of a loaded state_dict before it is copied."""
+        value = state_dict.get(prefix + "gamma_")
+        if value is None:
+            return  # reported as a missing key by strict loading
+        if not isinstance(value, Tensor) or value.numel() != 1:
+            raise ValueError(f"{prefix}gamma_ must be a scalar tensor")
+        module._gamma = _check_gamma(float(value))
+
+    def _apply(self, fn, recurse=True):
+        # gamma_ follows the device but stays float64 under .float() / .half().
+        gamma = self._buffers["gamma_"]
+        super()._apply(fn, recurse)
+        self._buffers["gamma_"] = gamma.to(device=self.out_bias.device)
+        return self
+
+    def freeze(self) -> FrozenLipschitzMLP:
+        """Solve-free snapshot with the same call signature (for export).
+
+        Every forward of this module evaluates Cayley transforms with
+        ``torch.linalg.solve``, which ONNX cannot express. The returned
+        :class:`FrozenLipschitzMLP` wraps :meth:`to_sequential` (plain
+        ``nn.Linear`` / activation layers), handles context and shapes like
+        this module and computes the same function. It is a detached snapshot:
+        later changes of the parameters are not reflected.
+        """
+        return FrozenLipschitzMLP(self)
+
+    def _output_weight(self) -> Tensor:
+        """``g * sqrt(gamma) * B_L`` of shape ``(out_features, hidden[-1])``."""
+        _, B = _cayley(self.out_X, self.out_Y)
+        return (self.out_gain.value() * math.sqrt(self.gamma)) * B
+
+    def _input(self, x: Tensor, context: Optional[Tensor]) -> Tensor:
+        B = x.shape[0]
+        h = x.reshape(B, self.in_features)
+        ctx = _prepare_context(context, self.context_dim, B, h)
+        if ctx is not None:
+            h = torch.cat([h, ctx], dim=1)
+        return h
+
+    def forward(self, x: Tensor, context: Optional[Tensor] = None) -> Tensor:
+        """Evaluates the network.
+
+        Args:
+            x: ``(B, *in_shape)``.
+            context: ``None``, a shared ``(context_dim,)`` / ``(1, context_dim)``
+                vector or a batch ``(B, context_dim)``; ignored if
+                ``context_dim == 0``, zeros if ``None``.
+
+        Returns:
+            ``(B, *out_shape)``.
+        """
+        B = x.shape[0]
+        h = math.sqrt(self.gamma) * self._input(x, context)
+        for layer in self.layers:
+            h = layer(h)
+        out = F.linear(h, self._output_weight(), self.out_bias)
+        return out.reshape(B, *self.out_shape)
+
+    def _lipschitz_upper_bound(self) -> float:
+        return self.gamma * abs(float(self.out_gain.value().detach()))
+
+    @torch.no_grad()
+    def to_sequential(self) -> nn.Sequential:
+        """Materializes the network as ``Linear -> act -> ... -> Linear`` (Eq. 8).
+
+        The merged weights are ``W_0 = sqrt(2 gamma) Psi_0^{-1} B_0``,
+        ``W_k = 2 Psi_k^{-1} B_k A_{k-1}^T Psi_{k-1}`` and
+        ``W_L = g sqrt(2 gamma) B_L A_{L-1}^T Psi_{L-1}``. The result is a
+        detached snapshot on the device and with the dtype of the parameters.
+        It acts on the flattened joint input ``[x.reshape(B, -1), context]``
+        (``(B, in_features + context_dim)``) and returns the flattened output
+        ``(B, out_features)``; it is piecewise affine with ReLU / LeakyReLU and
+        can be passed to linear-layer merging, MILP/SMT encoders or ONNX.
+
+        Returns:
+            An ``nn.Sequential`` of ``nn.Linear`` and activation modules.
+        """
+        mods = []
+        carry: Optional[Tensor] = None  # pending linear map from the previous layer's A^T Psi part
+        scale = math.sqrt(self.gamma)
+        for layer in self.layers:
+            W_in, b, W_out = layer.weights()
+            W = W_in * scale if carry is None else W_in @ carry
+            lin = nn.Linear(W.shape[1], W.shape[0], dtype=W.dtype, device=W.device)
+            lin.weight.copy_(W)
+            lin.bias.copy_(b)
+            mods += [lin, layer.act]
+            carry = W_out
+        W = self._output_weight() @ carry
+        lin = nn.Linear(W.shape[1], W.shape[0], dtype=W.dtype, device=W.device)
+        lin.weight.copy_(W)
+        lin.bias.copy_(self.out_bias)
+        mods.append(lin)
+        return nn.Sequential(*mods)
+
+
+class FrozenLipschitzMLP(nn.Module):
+    """Frozen, solve-free copy of a :class:`LipschitzMLP` (see :meth:`LipschitzMLP.freeze`).
+
+    Holds the :meth:`LipschitzMLP.to_sequential` stack and applies it to the
+    flattened joint input ``[x, context]``, with the same context handling and
+    output shape as the original. Only standard ops (``Linear``, activation,
+    ``cat``, ``reshape``), so it can be exported to ONNX. The certified bound
+    of the original is kept for :func:`lipschitz_upper_bound`.
+    """
+
+    def __init__(self, net: LipschitzMLP):
+        super().__init__()
+        self.in_shape, self.out_shape = net.in_shape, net.out_shape
+        self.in_features, self.out_features = net.in_features, net.out_features
+        self.context_dim = net.context_dim
+        self.piecewise_affine = net.piecewise_affine
+        self._bound = net._lipschitz_upper_bound()
+        self.net = net.to_sequential()
+        self.train(net.training)
+
+    def forward(self, x: Tensor, context: Optional[Tensor] = None) -> Tensor:
+        B = x.shape[0]
+        h = x.reshape(B, self.in_features)
+        ctx = _prepare_context(context, self.context_dim, B, h)
+        if ctx is not None:
+            h = torch.cat([h, ctx], dim=1)
+        return self.net(h).reshape(B, *self.out_shape)
+
+    def _lipschitz_upper_bound(self) -> float:
+        return self._bound
+
+
+def freeze_conditioners(module: nn.Module) -> nn.Module:
+    """Replaces every :class:`LipschitzMLP` inside ``module`` by its :meth:`~LipschitzMLP.freeze` snapshot.
+
+    Used by :func:`cjd_flows.export.to_onnx`: the Cayley transforms of the
+    sandwich layers need ``torch.linalg.solve``, which ONNX cannot express.
+
+    Args:
+        module: any module (flow, bijection, conditioner).
+
+    Returns:
+        ``module`` itself if it contains no :class:`LipschitzMLP`; otherwise a
+        deep copy in which each one is replaced (``module`` is not modified).
+    """
+    if isinstance(module, LipschitzMLP):
+        return module.freeze()
+    if not any(isinstance(m, LipschitzMLP) for m in module.modules()):
+        return module
+    module = copy.deepcopy(module)
+    targets = [(name, m) for name, m in module.named_modules() if isinstance(m, LipschitzMLP)]
+    for name, m in targets:
+        parent_name, _, child = name.rpartition(".")
+        setattr(module.get_submodule(parent_name), child, m.freeze())
+    return module
 
 
 # --------------------------------------------------------------------------- ConvNet
