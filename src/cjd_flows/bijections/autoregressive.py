@@ -22,6 +22,7 @@ import torch
 import torch.utils.checkpoint
 from torch import Tensor, nn
 
+from cjd_flows.bijections.linear import _validate_log_bound
 from cjd_flows.conditioners import MADE, _JetBlock, _prepare_context, _TokenMLP, make_activation
 from cjd_flows.core import ShapeLike, VolumePreserving, as_shape
 
@@ -269,7 +270,7 @@ class TransformerAutoregressive(VolumePreserving):
         self.context_dim = int(context_dim)
         self.reverse = bool(reverse)
         self.scale = bool(scale)
-        self.clamp = clamp
+        self.clamp = _validate_log_bound("clamp", clamp)
         self.grad_checkpointing = grad_checkpointing
 
         self.inp = nn.Linear(D, embed_dim)

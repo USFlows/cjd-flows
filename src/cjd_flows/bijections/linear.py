@@ -90,6 +90,26 @@ def _channel_view(v: Tensor, x: Tensor) -> Tensor:
     return v.view(1, -1, *([1] * (x.dim() - 2)))
 
 
+#: accepted range of a float log-scale bound; outside it the clamp ``M tanh(s / M)`` is not
+#: representable in float32 (``M -> inf`` or ``0`` gives NaN, a negative ``M`` flips the hard
+#: clamp) and above ``ln(float64 max) ≈ 709`` it bounds nothing
+MIN_LOG_BOUND = 1e-6
+MAX_LOG_BOUND = 700.0
+
+
+def _validate_log_bound(name: str, value: Optional[float]) -> Optional[float]:
+    """Checks a user-supplied log-scale bound and returns it as ``float`` (``None`` = no bound).
+
+    Raises:
+        ValueError: if ``value`` is not finite or outside ``[MIN_LOG_BOUND, MAX_LOG_BOUND]``.
+    """
+    if value is None:
+        return None
+    if not (math.isfinite(value) and MIN_LOG_BOUND <= value <= MAX_LOG_BOUND):
+        raise ValueError(f"{name} must lie in [{MIN_LOG_BOUND}, {MAX_LOG_BOUND}] (use None for no bound), got {value!r}")
+    return float(value)
+
+
 def _soft_clamp(s: Tensor, bound: Optional[float], soft: bool) -> Tensor:
     if bound is None:
         return s
@@ -200,7 +220,12 @@ class LULinear(ChannelLinear):
             (with ``identity_init=False`` the orthogonal init is then ``P^T Q``).
         prior_scale: scale ``σ`` of the bilateral log-normal prior used by
             :meth:`log_prior` (``None`` disables the prior).
-        max_log_scale: bound on each ``|log_s|`` (``None`` disables clamping).
+        max_log_scale: bound on each ``|log_s|``, a float in ``[1e-6, 700]``
+            (other values, including ``0``, negative and non-finite ones, raise
+            ``ValueError``); ``None`` disables clamping. The range only guards
+            against NaN: in float32 a bound above about 88 does not keep the
+            weight finite once ``|log_s|`` grows past it (use float64 or a
+            smaller bound; the default is 8).
         soft_clamp: use a smooth ``tanh`` clamp instead of a hard clamp.
         bias: whether to learn a bias.
     """
@@ -217,6 +242,7 @@ class LULinear(ChannelLinear):
         bias: bool = True,
     ):
         super().__init__(event_shape)
+        max_log_scale = _validate_log_bound("max_log_scale", max_log_scale)
         C = self.channels
         self.unit_det = unit_det
         self.prior_scale = prior_scale
@@ -559,8 +585,8 @@ class CirculantDiagonalLinear(ChannelLinear):
     AUTO_LOG_MODULUS_BUDGET = math.log(AUTO_MAX_CONDITION_NUMBER) / 2
     #: accepted range of a float ``max_log_modulus``; outside it the clamp is not
     #: representable in float32 (NaN) and above ``ln(float64 max) ≈ 709`` it bounds nothing
-    MIN_LOG_MODULUS_BOUND = 1e-6
-    MAX_LOG_MODULUS_BOUND = 700.0
+    MIN_LOG_MODULUS_BOUND = MIN_LOG_BOUND
+    MAX_LOG_MODULUS_BOUND = MAX_LOG_BOUND
 
     def __init__(
         self,
@@ -580,18 +606,10 @@ class CirculantDiagonalLinear(ChannelLinear):
             if max_log_modulus != "auto":
                 raise ValueError(f"max_log_modulus must be a number, 'auto' or None, got {max_log_modulus!r}")
             max_log_modulus = self.AUTO_LOG_MODULUS_BUDGET / (2 * m - 1)
-        if max_log_modulus is not None and not (
-            math.isfinite(max_log_modulus) and self.MIN_LOG_MODULUS_BOUND <= max_log_modulus <= self.MAX_LOG_MODULUS_BOUND
-        ):
-            # Outside this range the clamp M tanh(s / M) is not representable in float32
-            # (M -> inf or 0 gives NaN) and a bound above ~709 no longer bounds exp anyway.
-            raise ValueError(
-                f"max_log_modulus must lie in [{self.MIN_LOG_MODULUS_BOUND}, {self.MAX_LOG_MODULUS_BOUND}] "
-                f"(use None for no bound), got {max_log_modulus!r}"
-            )
+        max_log_modulus = _validate_log_bound("max_log_modulus", max_log_modulus)
         self.num_factors = m
         self.unit_det = unit_det
-        self.max_log_modulus = None if max_log_modulus is None else float(max_log_modulus)
+        self.max_log_modulus = max_log_modulus
         self.soft_clamp = soft_clamp
         self.volume_preserving = unit_det
 

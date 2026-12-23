@@ -25,6 +25,7 @@ from typing import Callable, Optional, Tuple, Union
 import torch
 from torch import Tensor, nn
 
+from cjd_flows.bijections.linear import _validate_log_bound
 from cjd_flows.core import ShapeLike, VolumePreserving, as_shape
 
 __all__ = [
@@ -352,7 +353,7 @@ class GINCoupling(_SplitCoupling):
 
     def __init__(self, event_shape, conditioner, split="channel", parity=0, seed=0, clamp: Optional[float] = 2.0):
         super().__init__(event_shape, conditioner, split, parity, seed)
-        self.clamp = clamp
+        self.clamp = _validate_log_bound("clamp", clamp)
         self.piecewise_affine = False
 
     def _scale_shift(self, params: Tensor) -> Tuple[Tensor, Tensor]:

@@ -70,6 +70,20 @@ uses [semantic versioning](https://semver.org/).
   majorant). Only for strictly decreasing profiles do latent and HDR calibration
   coincide.
 
+### Fixed
+
+- `LULinear(max_log_scale=...)` is validated like
+  `CirculantDiagonalLinear(max_log_modulus=...)`: a float must be finite and
+  lie in `[1e-6, 700]`, otherwise `ValueError` (`None` still means no clamp).
+  Before, `0`, `inf`, `1e39` and `1e-46` gave an all-NaN layer (or a float32
+  `RuntimeError`) and a negative bound such as `-2` silently gave
+  `log_diag() = -2` and a log-determinant of `-6` instead of `0` at identity
+  initialisation. The check is one shared helper in `cjd_flows.bijections.linear`;
+  `GINCoupling(clamp=...)` and `TransformerAutoregressive(clamp=...)`, which
+  write the same soft clamp inline and gave NaN for the same values, use it too.
+  The range only guards against NaN: in float32 a bound above about 88 does not
+  keep the layer finite once the parameters saturate it.
+
 ### Changed
 
 - The `legacy` extra requires `pyro-ppl>=1.9.3`, the first release that works
