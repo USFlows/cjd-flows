@@ -482,19 +482,24 @@ class CirculantDiagonalLinear(ChannelLinear):
     or ``exp(log_modulus + i·phase)`` (the interior frequencies). Only the
     ``rfft`` half-spectrum ``k = 0, …, ⌊n/2⌋`` is stored; the other half is its
     complex conjugate, so every circulant is real. In exact arithmetic no
-    parameter value can make an entry zero. In floating point ``exp``
-    underflows to ``0`` or overflows to ``inf`` (float32: below about ``-103``
-    / above about ``88``), and products of the ``2m - 1`` factors earlier;
-    the map then returns ``inf``/NaN while :meth:`log_abs_det`, computed in
-    closed form from the log-moduli, stays finite. Therefore the log-moduli
-    are bounded **by default**: ``max_log_modulus="auto"`` uses
-    ``M = 30 / (2m - 1)``, so every product of factors (and of their
-    inverses) has singular values in ``[e^{-30}, e^{30}]``, or
-    ``[e^{-60}, e^{60}]`` with ``unit_det=True``, which float32 represents
-    with a wide margin for inputs of moderate magnitude.
-    ``max_log_modulus=None`` removes the bound; invertibility, and the
-    agreement of :meth:`log_abs_det` with the map, then hold only as long as
-    the user keeps the parameters in range.
+    parameter value can make an entry zero, but in floating point an
+    ill-conditioned ``W`` is not invertible in practice: with a condition
+    number beyond about ``1 / eps`` (float32: ``eps ≈ 1.2e-7``, i.e. about
+    ``e^{16}``) rounding merges directions of the input, the round trip
+    ``inverse(forward(x))`` is inaccurate and the materialized matrix no
+    longer has the determinant :meth:`log_abs_det` reports (computed in closed
+    form from the log-moduli, which stays finite and "correct" for the exact
+    map). Therefore the log-moduli are bounded **by default**, chosen for the
+    working precision: ``max_log_modulus="auto"`` uses
+    ``M = ln(1e4) / (2 (2m - 1))`` (``≈ 1.5`` for ``m = 2``), so the
+    certified :attr:`max_condition_number` is ``1e4`` for all parameter
+    values, and float32 round trips keep about three significant digits in
+    the worst case. That suffices for a mixing layer: overall scale is the job
+    of :class:`ActNorm`. A float ``max_log_modulus`` larger than the default,
+    or ``None`` (no bound), are opt-outs; they can make float32 round trips
+    inaccurate (and with ``None`` ``exp`` can under-/overflow), so
+    invertibility and the agreement of :meth:`log_abs_det` with the map then
+    hold only as long as the user keeps the parameters well conditioned.
 
     **Log-determinant.** ``det(AB) = det A det B`` and the eigenvalues of a
     circulant are its spectrum (Sec. 3.1, Eqs. 12-15), so
@@ -532,8 +537,9 @@ class CirculantDiagonalLinear(ChannelLinear):
             range within a factor, and with it the conditioning bound, is
             unchanged (but individual log-moduli may then leave ``[-M, M]``).
         max_log_modulus: bound ``M > 0`` on every log-modulus; ``"auto"``
-            (default) is ``30 / (2m - 1)`` (see above); ``None`` disables the
-            bound (unsafe at extreme parameter values, see above).
+            (default) is ``ln(1e4) / (2 (2m - 1))``, giving ``cond(W) <= 1e4``
+            (see above); larger values or ``None`` (no bound) can make float32
+            round trips inaccurate (see above).
         soft_clamp: use the smooth clamp ``M tanh(s / M)`` instead of a hard
             clamp.
         bias: whether to learn a bias.
@@ -545,8 +551,11 @@ class CirculantDiagonalLinear(ChannelLinear):
         matrix via :func:`merge_linear`.
     """
 
-    #: total log-modulus budget of ``max_log_modulus="auto"`` (``M = budget / (2m - 1)``)
-    AUTO_LOG_MODULUS_BUDGET = 30.0
+    #: largest guaranteed condition number of ``max_log_modulus="auto"``
+    AUTO_MAX_CONDITION_NUMBER = 1e4
+    #: total log-modulus budget of ``max_log_modulus="auto"`` (``M = budget / (2m - 1)``),
+    #: ``ln(1e4) / 2 ≈ 4.6`` so that :attr:`max_condition_number` ``= exp(2 budget) = 1e4``
+    AUTO_LOG_MODULUS_BUDGET = math.log(AUTO_MAX_CONDITION_NUMBER) / 2
 
     def __init__(
         self,

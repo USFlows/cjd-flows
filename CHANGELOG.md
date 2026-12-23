@@ -15,9 +15,12 @@ uses [semantic versioning](https://semver.org/).
   log-determinant, `O(mn log n)` forward and inverse via `rfft`/`irfft`.
   Real and invertible (log-modulus plus sign or phase for every entry, `rfft`
   half-spectrum with real DC/Nyquist terms); the log-moduli are bounded by
-  default (`max_log_modulus="auto"`, `M = 30 / (2m - 1)`) so no entry
-  underflows to 0 or overflows in float32 and `log_abs_det()` stays consistent
-  with the map (`max_log_modulus=None` opts out). Log-determinant over the
+  default for the working precision (`max_log_modulus="auto"`,
+  `M = ln(1e4) / (2 (2m - 1))`, about 1.5 for `m = 2`), so the certified
+  condition number is at most `1e4`, float32 round trips stay accurate and
+  `log_abs_det()` stays consistent with the map; scale is left to `ActNorm`.
+  Larger float values or `max_log_modulus=None` opt out and can make float32
+  round trips inaccurate. Log-determinant over the
   full spectrum, optional `unit_det` (zero-sum log-moduli), and certified bounds
   on the condition number and the
   Lipschitz constants (`condition_number_bound`, `log_norm_bounds`,

@@ -153,8 +153,29 @@ def test_auto_bound_default_and_opt_out():
         M = CirculantDiagonalLinear.AUTO_LOG_MODULUS_BUDGET / (2 * m - 1)
         assert layer.max_log_modulus == pytest.approx(M)
         assert layer.max_condition_number == pytest.approx(math.exp(2 * M * (2 * m - 1)))
+        # chosen for float32 working precision, not only against overflow (PR #144, finding 1)
+        assert layer.max_condition_number == pytest.approx(1e4)
     assert CirculantDiagonalLinear(4, max_log_modulus=None).max_log_modulus is None
-    assert CirculantDiagonalLinear(4, max_log_modulus="auto").max_log_modulus == pytest.approx(10.0)
+    assert CirculantDiagonalLinear(4, max_log_modulus="auto").max_log_modulus == pytest.approx(math.log(1e4) / 6)
+
+
+@pytest.mark.parametrize("unit_det", [False, True])
+def test_auto_bound_keeps_float32_round_trip_accurate(unit_det):
+    """Regression (PR #144, finding 1): the old overflow-only default (budget 30) allowed
+    cond(W) up to e^60; with n=2, m=2 and spectrum exp(+-10) both columns of the float32
+    weight rounded to the same values and inverse(forward([1, 0])) gave [0.5, 0.5]."""
+    layer = CirculantDiagonalLinear(2, num_factors=2, unit_det=unit_det)
+    with torch.no_grad():
+        layer.diag_log_modulus.zero_()
+        layer.freq_log_modulus.copy_(torch.tensor([[120.0, -120.0]]))
+    x = torch.tensor([[1.0, 0.0], [0.0, 1.0], [0.3, -2.0]])
+    x2 = layer.inverse(layer(x))
+    torch.testing.assert_close(x2, x, atol=1e-5, rtol=1e-5)
+    W = layer.weight()
+    assert W.dtype == torch.float32
+    assert torch.linalg.cond(W.double()).item() <= 1e4 * (1 + 1e-6)
+    slog = torch.linalg.slogdet(W.double()).logabsdet
+    torch.testing.assert_close(layer.log_abs_det().double(), slog, atol=1e-5, rtol=1e-5)
 
 
 def test_extreme_parameters_stay_invertible_unbounded_float64():

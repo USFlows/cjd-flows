@@ -32,14 +32,16 @@ LAYERS = {
 def _time(fn, device: str, repeats: int) -> float:
     """Median wall time of ``fn()`` in milliseconds."""
     fn()  # warm-up
+    # synchronize the device that runs the benchmark, not the current CUDA device
+    cuda = torch.device(device) if device.startswith("cuda") else None
     times = []
     for _ in range(repeats):
-        if device.startswith("cuda"):
-            torch.cuda.synchronize()
+        if cuda is not None:
+            torch.cuda.synchronize(cuda)
         t0 = time.perf_counter()
         fn()
-        if device.startswith("cuda"):
-            torch.cuda.synchronize()
+        if cuda is not None:
+            torch.cuda.synchronize(cuda)
         times.append(1e3 * (time.perf_counter() - t0))
     return sorted(times)[len(times) // 2]
 
