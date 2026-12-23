@@ -3,12 +3,32 @@
 # Agent work targets `develop`; merging stays with the maintainer, and
 # releases go from develop to main (MISSION.md, "Process", "Releases").
 #
+# Two modes, chosen automatically:
+#   - fresh: no open PR for `agent/issue-<n>`. The agent builds on develop;
+#     the branch is (re)created and force-pushed.
+#   - revision: an open PR from `agent/issue-<n>` exists (relabel the issue
+#     to start it). The agent continues on the PR branch and works through the
+#     unresolved review threads (maintainers and Copilot) and new maintainer
+#     comments on the PR; the fix is pushed as a new commit on top, never
+#     force-pushed. A manual dispatch with mode=fresh starts over instead.
+#
+# Model: the issue label `complexity:low` (set by the scout, changeable by a
+# maintainer) selects Sonnet; `complexity:medium`, `complexity:high` or no
+# label select Opus. A manual dispatch can name a model.
+#
+# Internal review gate: before anything is pushed, a separate reviewer (Opus,
+# fresh context) reviews the change against .github/agent/review-checklist.md
+# and the paper; if it finds problems, the implementer fixes them in a second
+# session. The checklist collects the kinds of mistakes code reviews found on
+# earlier agent PRs.
+#
 # Two jobs, so that the agent never holds a token with write access:
 #   1. `implement` (read-only token): the agent edits the working tree and runs
 #      the tests; the result is uploaded as a patch.
-#   2. `publish` (write token, no agent): applies the patch, pushes a branch
+#   2. `publish` (write token, no agent): applies the patch, pushes the branch
 #      `agent/issue-<n>` and comments on the issue with a link that opens the
-#      PR (the organization does not allow Actions to create PRs).
+#      PR (the organization does not allow Actions to create PRs), or, in
+#      revision mode, updates the open PR.
 #
 # Sandbox: everything the agent executes (tests, scripts, code it wrote) runs
 # through .github/agent/sbx, a bubblewrap sandbox with no network, no view of
@@ -22,7 +42,9 @@
 # it out. Claude's own file tools are limited to the workspace by permission
 # rules (settings below). The sandbox is self-tested on the runner before the
 # agent starts (.github/agent/sbx-selftest.sh); if a check fails, the run
-# stops. Adapted from the AutStr factory.
+# stops. The sandbox, its scripts and the review checklist always come from
+# develop, also in revision mode (the PR branch may carry older versions).
+# Adapted from the AutStr factory.
 #
 # Authentication: the Claude Pro OAuth token in the repository secret
 # CLAUDE_CODE_OAUTH_TOKEN (see scout.yml). Runs count against the usage limits
@@ -37,11 +59,16 @@ on:
       issue:
         description: "Issue number (must carry the label agent-ready)"
         required: true
+      mode:
+        description: "auto: revise the open PR if there is one, else start fresh; fresh: rebuild from develop (force-push)"
+        type: choice
+        options: [auto, fresh]
+        default: auto
       model:
-        description: "Claude model"
-        default: "claude-sonnet-5-5"
+        description: "Claude model for the implementer (empty: from the complexity label)"
+        default: ""
       debug:
-        description: "Show the agent's full transcript in the log (public!)"
+        description: "Show the agents' full transcripts in the log (public!)"
         type: boolean
         default: false
 
@@ -52,31 +79,71 @@ concurrency:
 env:
   ISSUE: ${{ github.event.issue.number || inputs.issue }}
   UV_TORCH_BACKEND: cpu
+  REVIEW_MODEL: claude-opus-5-5
+  # Settings shared by every agent session. Layers besides the sandbox: deny
+  # the Bash tool (commands go through mcp__sbx__run, see above); blank the
+  # Actions runtime credentials; keep Claude's own file tools away from the
+  # runner's temp dir (the Actions command files), /proc, Claude's config,
+  # .git and .github. What a session may edit is set by its --allowedTools,
+  # and --setting-sources user ignores settings files in the repository.
+  # MCP_TOOL_TIMEOUT (ms) lets a test run use the server's 30 minutes.
+  AGENT_SETTINGS: '{"env": {"ACTIONS_RUNTIME_TOKEN": "", "ACTIONS_CACHE_URL": "", "ACTIONS_RESULTS_URL": "", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "", "ACTIONS_ID_TOKEN_REQUEST_URL": "", "MCP_TOOL_TIMEOUT": "1900000"}, "permissions": {"deny": ["Bash", "Read(//proc/**)", "Read(//sys/**)", "Read(//home/runner/work/_temp/**)", "Read(//home/runner/work/_actions/**)", "Read(//home/runner/runners/**)", "Read(//home/runner/actions-runner/**)", "Read(~/.claude/**)", "Read(~/.claude.json)", "Read(~/.config/**)", "Read(~/.ssh/**)", "Read(~/.gitconfig)", "Edit(./.git/**)", "Edit(./.github/**)"]}}'
 
 jobs:
   implement:
     if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'agent-ready'
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 240
     outputs:
       base_sha: ${{ steps.base.outputs.sha }}
+      mode: ${{ steps.plan.outputs.mode }}
+      model: ${{ steps.plan.outputs.model }}
     permissions:
       contents: read
       issues: read
+      pull-requests: read  # find the open PR and read its reviews (revision mode)
       # No id-token: the explicit github_token input makes OIDC unnecessary,
       # and an OIDC identity could be exchanged for a write-capable app token.
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
+      - name: Choose mode and model
+        id: plan
+        env:
+          MODE_INPUT: ${{ inputs.mode || 'auto' }}
+          MODEL_INPUT: ${{ inputs.model }}
+        run: |
+          branch="agent/issue-$ISSUE"
+          # Only a PR from this repository's own branch counts (not a fork
+          # with a branch of the same name).
+          pr=$(gh pr list --head "$branch" --state open --json number,headRefOid,headRepository,headRepositoryOwner \
+               -q "map(select(.headRepositoryOwner.login + \"/\" + .headRepository.name == \"$GH_REPO\")) | .[0] // empty")
+          if [ -n "$pr" ] && [ "$MODE_INPUT" != fresh ]; then
+            mode=revision
+            head=$(jq -r .headRefOid <<<"$pr")
+            [[ "$head" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid PR head: $head"; exit 1; }
+            { echo "pr=$(jq -r .number <<<"$pr")"; echo "head=$head"; } >> "$GITHUB_OUTPUT"
+          else
+            mode=fresh
+          fi
+          labels=$(gh issue view "$ISSUE" --json labels -q '[.labels[].name] | join(",")')
+          if [ -n "$MODEL_INPUT" ]; then
+            model="$MODEL_INPUT"
+          elif [[ ",$labels," == *",complexity:low,"* ]]; then
+            model=claude-sonnet-5-5
+          else
+            model=claude-opus-5-5  # medium, high or unrated
+          fi
+          [[ "$model" =~ ^claude-[a-z0-9.-]+$ ]] || { echo "::error::invalid model name: $model"; exit 1; }
+          { echo "mode=$mode"; echo "model=$model"; } >> "$GITHUB_OUTPUT"
+          echo "issue #$ISSUE, labels: $labels; mode: $mode; implementer: $model; reviewer: $REVIEW_MODEL"
+
       - uses: actions/checkout@v7
         with:
-          ref: develop  # agent work builds on develop, never on main
+          ref: develop  # tooling (sandbox scripts, checklist) always from develop
+          fetch-depth: 0  # the PR head and the merge base with develop
           persist-credentials: false
-
-      - name: Record the base commit
-        # Set before the agent runs; the publish job checks out exactly this
-        # commit, so the patch applies to the tree the agent tested even if
-        # develop moves on in the meantime.
-        id: base
-        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Treat all files as plain bytes (no LFS filter)
         # .gitattributes routes images through LFS, but some are committed as
@@ -110,22 +177,50 @@ jobs:
           # The agent's only way to run commands: the sbx MCP server, started
           # with an empty environment.
           printf '%s\n' '{"mcpServers": {"sbx": {"command": "/usr/bin/env", "args": ["-i", "/usr/bin/python3", "-I", "/usr/local/lib/sbx/sbx_mcp.py"]}}}' > "$RUNNER_TEMP/sbx-mcp.json"
+          # The agents' files live in .agent/ inside the workspace (Claude's file
+          # tools may not leave it); git ignores the directory. The review
+          # checklist is taken from develop (the PR branch may be older).
+          mkdir -p .agent && echo '.agent/' >> .git/info/exclude
+          cp .github/agent/review-checklist.md .agent/checklist.md
 
-      - name: Collect the approved proposal
+      - name: Switch to the PR branch (revision mode)
+        if: steps.plan.outputs.mode == 'revision'
+        # The editable install follows the source tree; the PR branch never
+        # changes pyproject.toml or uv.lock, so the environment stays valid.
+        env:
+          HEAD_SHA: ${{ steps.plan.outputs.head }}
+        run: |
+          git checkout -q --detach "$HEAD_SHA"
+          git log --oneline -1
+
+      - name: Record the base commit
+        # Set before the agent runs; the publish job checks out exactly this
+        # commit, so the patch applies to the tree the agent tested even if
+        # develop or the PR branch moves on in the meantime. The diff base is
+        # where the whole change starts on develop (for the reviewer); the
+        # trusted copy stays in the runner temp dir.
+        id: base
+        run: |
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          git merge-base HEAD origin/develop > "$RUNNER_TEMP/diff_base"
+          cp "$RUNNER_TEMP/diff_base" .agent/diff_base
+
+      - name: Collect the approved proposal (and the PR review in revision mode)
         # Only the issue body and comments by maintainers/collaborators reach
         # the agent; comments by anyone else are dropped. For label-triggered
         # runs, title and body come from the labeling event, so edits made after
         # the approval are ignored. A manual dispatch (by a maintainer) uses the
-        # current text.
+        # current text. In revision mode: unresolved review threads opened by a
+        # maintainer or by Copilot's reviewer bot, the maintainers' replies in
+        # them, and maintainer reviews/comments on the PR newer than its head
+        # commit. Resolve a thread to keep it from the agent.
         env:
-          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           EVENT_TITLE: ${{ github.event.issue.title }}
           EVENT_BODY: ${{ github.event.issue.body }}
+          MODE: ${{ steps.plan.outputs.mode }}
+          PR: ${{ steps.plan.outputs.pr }}
         run: |
-          # The agent's files live in .agent/ inside the workspace (Claude's file
-          # tools may not leave it); git ignores the directory.
-          mkdir -p .agent && echo '.agent/' >> .git/info/exclude
           gh issue view "$ISSUE" --json number,title,body,labels,comments > "$RUNNER_TEMP/issue.json"
           python3 -I - "$RUNNER_TEMP/issue.json" .agent/task.md <<'EOF'
           import json, os, sys
@@ -144,22 +239,68 @@ jobs:
           open(sys.argv[2], "w").write("\n".join(parts))
           EOF
           cat .agent/task.md
+          [ "$MODE" = revision ] || exit 0
 
-      - uses: anthropics/claude-code-action@v1
+          gh pr view "$PR" --json body -q .body > .agent/pr_body.md
+          owner=${GH_REPO%/*}; name=${GH_REPO#*/}
+          gh api graphql -F owner="$owner" -F name="$name" -F pr="$PR" -f query='
+            query($owner: String!, $name: String!, $pr: Int!) {
+              repository(owner: $owner, name: $name) {
+                pullRequest(number: $pr) {
+                  commits(last: 1) { nodes { commit { committedDate } } }
+                  reviewThreads(first: 100) { nodes {
+                    isResolved isOutdated path line originalLine
+                    comments(first: 30) { nodes { author { login __typename } authorAssociation body createdAt } } } }
+                  reviews(last: 50) { nodes { author { login } authorAssociation body submittedAt } }
+                  comments(last: 50) { nodes { author { login } authorAssociation body createdAt } }
+                } } }' > "$RUNNER_TEMP/review.json"
+          python3 -I - "$RUNNER_TEMP/review.json" .agent/review_findings.md <<'EOF'
+          import json, sys
+          pr = json.load(open(sys.argv[1]))["data"]["repository"]["pullRequest"]
+          trusted = {"OWNER", "MEMBER", "COLLABORATOR"}
+          def is_trusted(c):
+              a = c.get("author") or {}
+              return c.get("authorAssociation") in trusted or (
+                  a.get("__typename") == "Bot" and a.get("login") == "copilot-pull-request-reviewer")
+          def who(c):
+              return (c.get("author") or {}).get("login", "ghost")
+          head_date = pr["commits"]["nodes"][0]["commit"]["committedDate"]
+          out, n = ["# Review findings to address\n"], 0
+          for t in pr["reviewThreads"]["nodes"]:
+              comments = t["comments"]["nodes"]
+              if t["isResolved"] or not comments or not is_trusted(comments[0]):
+                  continue
+              n += 1
+              line = t["line"] or t["originalLine"]
+              where = f"{t['path']}:{line}" if line else t["path"]
+              note = " (outdated: the code moved since the comment; check whether it still applies)" if t["isOutdated"] else ""
+              out.append(f"\n## Finding {n}: `{where}`{note}\n")
+              for c in comments:
+                  if is_trusted(c):
+                      out.append(f"**{who(c)}** ({c['createdAt']}):\n\n{c['body']}\n")
+          for kind, items, date_key in (("Review", pr["reviews"]["nodes"], "submittedAt"),
+                                        ("PR comment", pr["comments"]["nodes"], "createdAt")):
+              for c in items:
+                  if c.get("authorAssociation") in trusted and (c.get("body") or "").strip() and (c.get(date_key) or "") > head_date:
+                      n += 1
+                      out.append(f"\n## Finding {n}: {kind} by {who(c)} ({c[date_key]})\n\n{c['body']}\n")
+          if n == 0:
+              out.append("\nNo unresolved findings. Check the maintainer comments in task.md.\n")
+          open(sys.argv[2], "w").write("\n".join(out))
+          print(f"{n} finding(s) collected")
+          EOF
+          cat .agent/review_findings.md
+
+      - name: "Agent: implement"
+        if: steps.plan.outputs.mode == 'fresh'
+        uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ github.token }}
           show_full_output: ${{ inputs.debug == true }}
-          # Layers besides the sandbox: deny the Bash tool (commands go through
-          # mcp__sbx__run, see above); blank the Actions runtime credentials;
-          # keep Claude's own file tools away from the runner's temp dir (the
-          # Actions command files), /proc, Claude's config, .git and .github.
-          # Edits are allowed only inside the workspace (Edit(./**)), and
-          # --setting-sources user ignores settings files in the repository.
-          # MCP_TOOL_TIMEOUT (ms) lets a test run use the server's 30 minutes.
-          settings: '{"env": {"ACTIONS_RUNTIME_TOKEN": "", "ACTIONS_CACHE_URL": "", "ACTIONS_RESULTS_URL": "", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "", "ACTIONS_ID_TOKEN_REQUEST_URL": "", "MCP_TOOL_TIMEOUT": "1900000"}, "permissions": {"deny": ["Bash", "Read(//proc/**)", "Read(//sys/**)", "Read(//home/runner/work/_temp/**)", "Read(//home/runner/work/_actions/**)", "Read(//home/runner/runners/**)", "Read(//home/runner/actions-runner/**)", "Read(~/.claude/**)", "Read(~/.claude.json)", "Read(~/.config/**)", "Read(~/.ssh/**)", "Read(~/.gitconfig)", "Edit(./.git/**)", "Edit(./.github/**)"]}}'
+          settings: ${{ env.AGENT_SETTINGS }}
           claude_args: |
-            --model ${{ inputs.model || 'claude-sonnet-5-5' }}
+            --model ${{ steps.plan.outputs.model }}
             --max-turns 200
             --permission-mode default
             --setting-sources user
@@ -174,6 +315,9 @@ jobs:
             1. Read .agent/task.md, MISSION.md, docs/design.md and the parts
                of src/cjd_flows/ and tests/ that the change touches. Reuse what exists
                (e.g. the radial level-set helpers) instead of duplicating it.
+               Read .agent/checklist.md: it lists the mistakes code reviews found
+               on earlier agent pull requests. Design for it from the start, and
+               test every item that applies to your change.
             2. Read the cited paper itself, not only the abstract: try
                https://arxiv.org/html/<id>, then the PDF. Check the claims the
                implementation relies on (theorem statements, their assumptions,
@@ -194,7 +338,8 @@ jobs:
                implemented, Paper check (which claims you verified and where in the
                paper they are stated), Why the log-determinant stays constant (or why
                the change does not affect it), Deviations from the proposal, Tests,
-               Open questions for the maintainer.
+               Open questions for the maintainer. An independent reviewer checks the
+               change next, and you may be asked to fix its findings.
 
             Tools: read and search files with Read, Glob and Grep; edit with Edit and Write
             (inside the repository only). There is no Bash tool. To run anything, use the
@@ -207,22 +352,206 @@ jobs:
 
             Finish with a short summary of what you did.
 
-      - name: Package the result
+      - name: "Agent: address the PR review"
+        if: steps.plan.outputs.mode == 'revision'
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          show_full_output: ${{ inputs.debug == true }}
+          settings: ${{ env.AGENT_SETTINGS }}
+          claude_args: |
+            --model ${{ steps.plan.outputs.model }}
+            --max-turns 200
+            --permission-mode default
+            --setting-sources user
+            --mcp-config ${{ runner.temp }}/sbx-mcp.json
+            --allowedTools "Read,Glob,Grep,Edit(./**),WebSearch,WebFetch,mcp__sbx__run"
+          prompt: |
+            You are the implementation agent of the repository ${{ github.repository }}.
+            The proposal in .agent/task.md was implemented earlier; the working tree
+            is the branch of its open pull request #${{ steps.plan.outputs.pr }}
+            (`git diff $(cat .agent/diff_base)` shows the whole change against
+            develop). Reviewers left the findings in .agent/review_findings.md.
+            Maintainer comments in task.md and in the findings take precedence over
+            other reviewers.
+
+            1. Read .agent/task.md, .agent/review_findings.md, .agent/checklist.md
+               (mistakes found on earlier agent PRs), MISSION.md and the code the
+               findings refer to. Reread the relevant parts of the cited paper where a
+               finding concerns the mathematics.
+            2. Work through the findings one by one. For each, decide whether it is
+               correct. If it is, fix the cause (not only the symptom) and add a
+               regression test that fails without the fix. If it is not, do not
+               change the code; explain why. Then check whether the same mistake
+               occurs elsewhere in the change and fix it there too. Do not rewrite
+               parts no finding concerns.
+            3. Run `python -m pytest -m "not slow and not gpu" -n auto` and
+               `ruff check .` with mcp__sbx__run until both pass. Update CHANGELOG.md
+               and docs only where behaviour changed.
+            4. Do not commit or push; a later step does that. .agent/pr_body.md holds
+               the current PR description: keep it accurate for the code as it is now,
+               and add or update a section "Review findings" with one line per finding:
+               what it said, fixed / not changed, and how or why. Write
+               .agent/review_response.md, a short reply for the PR: the same list,
+               numbered as in review_findings.md, naming the regression test of each
+               fix. An independent reviewer checks your fixes next.
+
+            Tools: read and search files with Read, Glob and Grep; edit with Edit and Write
+            (inside the repository only). There is no Bash tool. To run anything, use the
+            tool mcp__sbx__run with one shell command, e.g.
+            `python -m pytest -q tests/v1/test_radial.py`, `ruff check .` or
+            `git diff --stat`; pipes and `&&` work inside the command. It runs in a sandbox
+            with the project's venv (CPU torch), the repository as working directory and
+            no internet; use WebFetch/WebSearch for papers. If a call is denied, use
+            another way instead of giving up.
+
+            Finish with a short summary of what you did.
+
+      - name: Prepare the internal review
+        # Accept the agent's .agent only as a real directory before writing to
+        # it (a symlink could redirect the write to a host file). The diff
+        # base comes from the trusted copy, not from .agent/.
         run: |
-          # The agent could have replaced .agent or the description by a symlink
-          # to a host file (e.g. /proc/<pid>/environ); accept only a regular
-          # file in a real directory, and copy it without following links.
+          if [ -L .agent ] || [ ! -d .agent ]; then echo "::error::.agent is not a directory"; exit 1; fi
+          base=$(cat "$RUNNER_TEMP/diff_base")
+          git add -A
+          git diff --cached "$base" > "$RUNNER_TEMP/change.diff"
+          git diff --cached --stat "$base"
+          git reset -q
+          rm -f .agent/review.md .agent/change.diff
+          cp "$RUNNER_TEMP/change.diff" .agent/change.diff
+
+      - name: "Agent: internal review"
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          show_full_output: ${{ inputs.debug == true }}
+          settings: ${{ env.AGENT_SETTINGS }}
+          claude_args: |
+            --model ${{ env.REVIEW_MODEL }}
+            --max-turns 100
+            --permission-mode default
+            --setting-sources user
+            --mcp-config ${{ runner.temp }}/sbx-mcp.json
+            --allowedTools "Read,Glob,Grep,Edit(./.agent/review.md),WebSearch,WebFetch,mcp__sbx__run"
+          prompt: |
+            You are the code reviewer of the repository ${{ github.repository }}. An
+            implementation agent changed the working tree to implement the proposal in
+            .agent/task.md; .agent/change.diff is the whole change against develop.
+            ${{ steps.plan.outputs.mode == 'revision' && 'This is a revision: the agent has just addressed the PR review in .agent/review_findings.md; check that each fix is right and complete, and review the whole change again.' || 'Nobody has reviewed it yet.' }}
+            Find the defects before a maintainer sees it.
+
+            1. Read .agent/task.md, MISSION.md (acceptance criteria, design rules),
+               .agent/checklist.md and the diff, then the code around it.
+            2. Go through every item of the checklist and check whether the change
+               violates it. Then look for anything else that gives a wrong result
+               without an error: wrong formulas or constants against the paper (read
+               the cited paper where the code relies on it), log-determinants,
+               densities, radii or coverage statements that do not hold, unhandled
+               edge cases, state that goes stale, broken export or serialization.
+               Also report security problems and gaps in the tests (a claimed
+               property that no test checks).
+            3. Verify suspicions by running code with mcp__sbx__run (a short
+               `python -c` script, or a test). Report only findings you have
+               confirmed or can argue concretely; no style remarks, no matters of
+               taste, nothing the linter checks. Do not change any file except
+               .agent/review.md.
+            4. Write .agent/review.md. Its first line is exactly `Findings: <n>`
+               (0 if nothing survived). Then one section per finding, the most severe
+               first: severity (high: wrong result or security; medium: wrong in an
+               edge case, or a claimed property no test checks; low: minor), file and
+               line, what goes wrong with a concrete input, how you confirmed it, and a
+               suggested fix.
+
+            The tool mcp__sbx__run runs one shell command in a sandbox with the
+            project's venv (CPU torch), the repository as working directory and no
+            internet; there is no Bash tool. Use WebFetch/WebSearch for papers.
+
+            Finish with the number of findings by severity.
+
+      - name: Read the review
+        id: review
+        run: |
+          python3 -I - <<'EOF' >> "$GITHUB_OUTPUT"
+          import os, re, shutil, sys
+          p = ".agent/review.md"
+          if os.path.islink(".agent") or os.path.islink(p) or not os.path.isfile(p):
+              print("::warning::the reviewer wrote no .agent/review.md", file=sys.stderr)
+              print("findings=unknown"); sys.exit(0)
+          shutil.copyfile(p, os.path.join(os.environ["RUNNER_TEMP"], "internal_review.md"), follow_symlinks=False)
+          first = open(p, encoding="utf-8", errors="replace").readline()
+          m = re.fullmatch(r"Findings:\s*(\d+)\s*", first)
+          print(f"findings={m.group(1) if m else 'unknown'}")
+          EOF
+          tail -1 "$GITHUB_OUTPUT"
+
+      - name: "Agent: fix the internal review findings"
+        if: steps.review.outputs.findings != '0'
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          show_full_output: ${{ inputs.debug == true }}
+          settings: ${{ env.AGENT_SETTINGS }}
+          claude_args: |
+            --model ${{ steps.plan.outputs.model }}
+            --max-turns 150
+            --permission-mode default
+            --setting-sources user
+            --mcp-config ${{ runner.temp }}/sbx-mcp.json
+            --allowedTools "Read,Glob,Grep,Edit(./**),WebSearch,WebFetch,mcp__sbx__run"
+          prompt: |
+            You are the implementation agent of the repository ${{ github.repository }}.
+            The working tree holds the change for the proposal in .agent/task.md
+            (`git diff $(cat .agent/diff_base)` shows all of it). An independent
+            reviewer wrote .agent/review.md (if it is missing or unreadable, review
+            the change yourself against .agent/checklist.md instead).
+
+            1. Read .agent/review.md, .agent/checklist.md and the code concerned.
+            2. Work through the findings one by one. If a finding is correct, fix the
+               cause and add a regression test that fails without the fix; check
+               whether the same mistake occurs elsewhere in the change. If it is not
+               correct, leave the code and say why. Do not rewrite unrelated parts.
+            3. Run `python -m pytest -m "not slow and not gpu" -n auto` and
+               `ruff check .` with mcp__sbx__run until both pass.
+            4. Do not commit or push. Update .agent/pr_body.md so that it describes the
+               code as it is now, and add or replace a section "Internal review" with
+               one line per finding: severity, what it said, fixed / not changed and
+               why. ${{ steps.plan.outputs.mode == 'revision' && 'Also append the same list to .agent/review_response.md under the heading "Internal review".' || '' }}
+
+            Tools: Read, Glob, Grep, Edit and Write (inside the repository only), and
+            mcp__sbx__run for one shell command in the sandbox (no internet, no Bash
+            tool); WebFetch/WebSearch for papers.
+
+            Finish with a short summary of what you did.
+
+      - name: Package the result
+        env:
+          MODE: ${{ steps.plan.outputs.mode }}
+        run: |
+          # The agent could have replaced .agent or a file in it by a symlink
+          # to a host file (e.g. /proc/<pid>/environ); accept only regular
+          # files in a real directory, and copy them without following links.
+          mkdir -p "$RUNNER_TEMP/out"
           if [ -L .agent ] || [ ! -d .agent ] || [ -L .agent/pr_body.md ] || [ ! -f .agent/pr_body.md ] || [ ! -s .agent/pr_body.md ]; then
             echo "::error::no PR description, or .agent/pr_body.md is not a regular file"; exit 1
           fi
-          cp --no-dereference .agent/pr_body.md "$RUNNER_TEMP/pr_body.md"
+          cp --no-dereference .agent/pr_body.md "$RUNNER_TEMP/out/pr_body.md"
+          if [ "$MODE" = revision ]; then
+            if [ -L .agent/review_response.md ] || [ ! -f .agent/review_response.md ]; then
+              echo "::error::no .agent/review_response.md, or it is not a regular file"; exit 1
+            fi
+            cp --no-dereference .agent/review_response.md "$RUNNER_TEMP/out/review_response.md"
+          fi
+          if [ -f "$RUNNER_TEMP/internal_review.md" ]; then cp "$RUNNER_TEMP/internal_review.md" "$RUNNER_TEMP/out/"; fi
           git add -A
           if git diff --cached --quiet; then echo "::error::the agent made no changes"; exit 1; fi
           git diff --cached --name-only --no-renames -z | python3 -I -c 'import re, sys; bad = [p for p in sys.stdin.buffer.read().decode("utf-8", "surrogateescape").split("\0") if re.match(r"\.github/|pyproject\.toml$|uv\.lock$", p)]; print(*bad, sep="\n"); sys.exit(1 if bad else 0)' \
             || { echo "::error::the agent changed files it must not touch (listed above)"; exit 1; }
           git diff --cached --stat
-          git diff --cached --binary > "$RUNNER_TEMP/agent.patch"
-          mkdir -p "$RUNNER_TEMP/out" && cp "$RUNNER_TEMP/agent.patch" "$RUNNER_TEMP/pr_body.md" "$RUNNER_TEMP/out/"
+          git diff --cached --binary > "$RUNNER_TEMP/out/agent.patch"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -236,20 +565,25 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
-      pull-requests: write  # only to update the description of an open PR
+      pull-requests: write  # update the description of an open PR and reply to its review
       issues: write
       actions: write        # dispatch CI on a rerun with an open PR
     env:
       GH_TOKEN: ${{ github.token }}
+      MODE: ${{ needs.implement.outputs.mode }}
+      MODEL: ${{ needs.implement.outputs.model }}
     steps:
-      - name: Validate the base commit
+      - name: Validate the job outputs
         env:
           BASE_SHA: ${{ needs.implement.outputs.base_sha }}
-        run: '[[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid base commit: $BASE_SHA"; exit 1; }'
+        run: |
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid base commit: $BASE_SHA"; exit 1; }
+          [[ "$MODE" =~ ^(fresh|revision)$ ]] || { echo "::error::invalid mode: $MODE"; exit 1; }
+          [[ "$MODEL" =~ ^claude-[a-z0-9.-]+$ ]] || { echo "::error::invalid model: $MODEL"; exit 1; }
 
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.implement.outputs.base_sha }}  # the commit the agent worked on (from develop)
+          ref: ${{ needs.implement.outputs.base_sha }}  # the commit the agent worked on (develop, or the PR head)
 
       - name: Treat all files as plain bytes (no LFS filter)
         # .gitattributes routes images through LFS, but some are committed as
@@ -273,18 +607,25 @@ jobs:
             || { echo "::error::the patch changes files the agent must not touch (listed above)"; exit 1; }
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "$title (#$ISSUE)" -m "Implemented by the implementation agent (.github/workflows/implement.yml)."
-          git push --force origin "$branch"  # agent-owned branch; a rerun replaces it
+          if [ "$MODE" = revision ]; then
+            git commit -m "Address review findings (#$ISSUE)" -m "Revised by the implementation agent ($MODEL, .github/workflows/implement.yml)."
+            # A fast-forward on top of the PR head; it fails (and changes
+            # nothing) if someone pushed to the branch since the agent started.
+            git push origin "HEAD:refs/heads/$branch"
+          else
+            git commit -m "$title (#$ISSUE)" -m "Implemented by the implementation agent ($MODEL, .github/workflows/implement.yml)."
+            git push --force origin "$branch"  # agent-owned branch; a fresh run replaces it
+          fi
           printf '%s' "$title" > "$RUNNER_TEMP/title.txt"
 
       - name: Hand over to the maintainer
         # The USFlows organization does not allow GitHub Actions to create pull
         # requests. The maintainer opens the PR from a link in an issue comment;
-        # a PR opened by a person also triggers CI the normal way. On a rerun
-        # with an open PR, the PR picks up the new commit; its description is
-        # updated and CI is dispatched (pushes with GITHUB_TOKEN trigger no
-        # workflows; workflow_dispatch is the documented exception, and
-        # docs.yml deploys only on pushes to main).
+        # a PR opened by a person also triggers CI the normal way. With an open
+        # PR, the PR picks up the new commit; its description is updated, the
+        # review response is posted, and CI is dispatched (pushes with
+        # GITHUB_TOKEN trigger no workflows; workflow_dispatch is the documented
+        # exception, and docs.yml deploys only on pushes to main).
         env:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
@@ -293,9 +634,22 @@ jobs:
           pr=$(gh pr list --head "$branch" --state open --json url -q '.[0].url // empty')
           if [ -n "$pr" ]; then
             gh pr edit "$branch" --body-file "$RUNNER_TEMP/out/pr_body.md"
+            if [ -f "$RUNNER_TEMP/out/review_response.md" ]; then
+              python3 -I - "$RUNNER_TEMP/out/review_response.md" "$RUNNER_TEMP/response.md" <<'EOF'
+          import os, sys
+          body = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+          if len(body) > 60000:
+              body = body[:60000] + "\n\n[truncated; full text in the run artifact]"
+          head = (f"The implementation agent ({os.environ['MODEL']}) addressed the review "
+                  f"([run]({os.environ['RUN_URL']})). Resolve the threads you accept, then "
+                  "re-request the Copilot review.\n\n")
+          open(sys.argv[2], "w").write(head + body)
+          EOF
+              gh pr comment "$branch" --body-file "$RUNNER_TEMP/response.md"
+            fi
             gh workflow run testing.yml --ref "$branch"
             gh workflow run docs.yml --ref "$branch"
-            gh issue comment "$ISSUE" --body "The implementation agent updated \`$branch\` and the description of $pr. Run: $RUN_URL"
+            gh issue comment "$ISSUE" --body "The implementation agent ($MODEL, $MODE mode) updated \`$branch\` and the description of $pr. Run: $RUN_URL"
             exit 0
           fi
           python3 -I - "$RUNNER_TEMP/title.txt" "$RUNNER_TEMP/out/pr_body.md" "$RUNNER_TEMP/comment.md" <<'EOF'
@@ -315,7 +669,8 @@ jobs:
           while fence in body:
               fence += "~"
           comment = (
-              f"The implementation agent pushed the branch `{branch}` ([run]({os.environ['RUN_URL']})).\n\n"
+              f"The implementation agent ({os.environ['MODEL']}) pushed the branch `{branch}` "
+              f"([run]({os.environ['RUN_URL']})); an internal reviewer checked it first (see the description).\n\n"
               f"**[Open the pull request]({url})** (choose \"Create draft pull request\" if you want a draft). "
               "CI starts when the PR is opened.\n\n"
               "<details><summary>PR description written by the agent (raw Markdown, use the copy button)</summary>\n\n"

@@ -96,8 +96,19 @@ good it is in general.
    (`.github/workflows/implement.yml`), which builds on `develop`, pushes the
    branch `agent/issue-<n>` and comments on the issue with a link that opens
    the pull request against `develop`. Maintainer comments on the issue are
-   passed to the agent and refine the proposal.
-4. **Merge:** always by a maintainer, into `develop`.
+   passed to the agent and refine the proposal. Before the branch is pushed,
+   an independent reviewer agent checks the change against
+   `.github/agent/review-checklist.md` and the paper, and the implementer
+   fixes what it finds. The scout rates each proposal's complexity
+   (label `complexity:low|medium|high`, changeable before approval); `low`
+   is implemented by Sonnet, everything else by Opus.
+4. **Revision:** once the pull request is open, unresolved review threads (by
+   maintainers or Copilot) and maintainer comments are handed back to the
+   agent by removing and re-adding `agent-ready`. It continues on the PR
+   branch, adds a commit with a regression test per fix and answers every
+   finding on the PR. Resolve threads that should not be addressed. When a
+   review finds a new kind of mistake, add it to the review checklist.
+5. **Merge:** always by a maintainer, into `develop`.
 
 Agent safety: the agents never hold a write token and never run a command
 outside a sandbox. The implementation agent has no shell; it runs commands only through the

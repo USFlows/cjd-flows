@@ -78,6 +78,20 @@ uses [semantic versioning](https://semver.org/).
   (setup-uv 7 puts it into `$RUNNER_TEMP`, which the sandbox hides), and
   `sbx-setup.sh` refuses to bind any directory inside the runner temp dir or
   `~/.claude`, `~/.config`, `~/.ssh`.
+- Agent review loop (`implement.yml`):
+  - **Revision mode:** re-adding `agent-ready` to an issue with an open agent
+    PR continues on the PR branch instead of rebuilding from `develop`. The
+    agent receives the unresolved review threads (maintainers and Copilot)
+    and new maintainer comments, pushes a commit with a regression test per
+    fix, and answers each finding on the PR.
+  - **Internal review gate:** before a branch is pushed, an independent
+    reviewer (Opus) checks the change against the new
+    `.github/agent/review-checklist.md` (the kinds of mistakes reviews found
+    on earlier agent PRs) and the paper; the implementer then fixes its
+    findings in a second session.
+  - **Complexity routing:** the scout (now Opus) rates each proposal
+    `low`/`medium`/`high` and the file job sets the label `complexity:*`;
+    `low` is implemented by Sonnet, everything else by Opus.
 
 ## [1.1.0] - 2026-12-18
 

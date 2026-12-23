@@ -1,6 +1,11 @@
 # Literature scout (issue #98): scans the literature for techniques that fit
 # MISSION.md and files them as `proposal` issues. Runs weekly and on demand.
 #
+# Each proposal carries a complexity rating; the `file` job turns it into the
+# label `complexity:<low|medium|high>`, which selects the model of the
+# implementation agent (implement.yml). A maintainer can change the label
+# before adding `agent-ready`.
+#
 # Authentication: a Claude Pro OAuth token created with `claude setup-token`,
 # stored as the repository secret CLAUDE_CODE_OAUTH_TOKEN. Runs count against
 # the usage limits of that subscription.
@@ -66,8 +71,8 @@ jobs:
           # from /proc, the runner's temp dir and Claude's config (see implement.yml).
           settings: '{"env": {"ACTIONS_RUNTIME_TOKEN": "", "ACTIONS_CACHE_URL": "", "ACTIONS_RESULTS_URL": "", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "", "ACTIONS_ID_TOKEN_REQUEST_URL": ""}, "permissions": {"deny": ["Read(//proc/**)", "Read(//sys/**)", "Read(//home/runner/work/_temp/**)", "Read(//home/runner/work/_actions/**)", "Read(//home/runner/runners/**)", "Read(//home/runner/actions-runner/**)", "Read(~/.claude/**)", "Read(~/.claude.json)", "Read(~/.config/**)", "Read(~/.ssh/**)", "Read(~/.gitconfig)", "Bash"]}}'
           claude_args: |
-            --model claude-sonnet-5-5
-            --max-turns 60
+            --model claude-opus-5-5
+            --max-turns 100
             --permission-mode default
             --setting-sources user
             --allowedTools "Read,Glob,Grep,WebSearch,WebFetch,Edit(./.agent/proposals/**)"
@@ -119,11 +124,26 @@ jobs:
                later step files them as issues with the label `proposal`; you have no
                shell and no other way to create issues. Use the sections of .github/ISSUE_TEMPLATE/proposal.yml as
                headings: Paper, Technique, Verified claims, Why it fits the mission, What it
-               adds, Implementation sketch, Test plan. Argue concretely why the
+               adds, Implementation sketch, Test plan, Complexity. Argue concretely why the
                log-determinant is constant. Cite the paper with a link and state its
                venue and year, or that it is a preprint. Follow the
                attribution rules in MISSION.md.
-            6. If nothing qualifies, write no file. Quality beats quantity; a wrong proposal
+            6. End each proposal with the section `## Complexity`. Its first line is
+               exactly `Rating: low`, `Rating: medium` or `Rating: high`; then two to
+               four sentences on why. The rating chooses the model of the
+               implementation agent, so judge how hard it is to get the change right,
+               not how long it is:
+               - low: self-contained, follows an existing pattern of the library
+                 closely, closed-form maths, few edge cases.
+               - medium: a new module or class, or non-trivial numerics, state or
+                 interaction with export, serialization or the bijection contract.
+               - high: new mathematical machinery, numerically delicate work (float32
+                 ranges, log space, complex arithmetic, FFT, iterative solvers),
+                 statistical guarantees that tests must establish (coverage, FDR,
+                 bounds), or changes across several modules.
+               Also list the risks the implementer must watch for (edge cases,
+               numerics, state), as they would appear in a code review.
+            7. If nothing qualifies, write no file. Quality beats quantity; a wrong proposal
                costs the maintainer time.
 
             Finish with a short summary: every search query and source you used, what you
@@ -170,8 +190,12 @@ jobs:
           name: proposals
           path: ${{ runner.temp }}/proposals
 
-      - name: Ensure the proposal label exists
-        run: gh label create proposal --color 5319e7 --description "Technique proposal (see MISSION.md)" 2>/dev/null || true
+      - name: Ensure the labels exist
+        run: |
+          gh label create proposal --color 5319e7 --description "Technique proposal (see MISSION.md)" 2>/dev/null || true
+          gh label create complexity:low --color c2e0c6 --description "Scout rating; the implementation agent uses Sonnet" 2>/dev/null || true
+          gh label create complexity:medium --color fbca04 --description "Scout rating; the implementation agent uses Opus" 2>/dev/null || true
+          gh label create complexity:high --color d93f0b --description "Scout rating; the implementation agent uses Opus" 2>/dev/null || true
 
       - name: File the proposals
         run: |
@@ -203,7 +227,13 @@ jobs:
                   continue
               if len(body) > 60000:
                   body = body[:60000] + "\n\n[truncated]"
-              url = subprocess.run(["gh", "issue", "create", "--label", "proposal", "--title", title, "--body-file", "-"],
+              rating = re.search(r"^##\s*Complexity\s*\n+\s*Rating:\s*(low|medium|high)\b", body, re.M | re.I)
+              labels = ["proposal"]
+              if rating:
+                  labels.append(f"complexity:{rating.group(1).lower()}")
+              else:
+                  print(f"::warning::{name}: no complexity rating; the implementation agent will use Opus")
+              url = subprocess.run(["gh", "issue", "create", "--label", ",".join(labels), "--title", title, "--body-file", "-"],
                                    input=body.strip() + "\n", text=True, capture_output=True, check=True).stdout.strip()
               print(f"filed {url}")
               existing.add(title.lower())
