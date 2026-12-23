@@ -8,6 +8,7 @@ import torch
 from cjd_flows.bijections.linear import (
     ActNorm,
     AffineFromMatrix,
+    CirculantDiagonalLinear,
     FixedOrthogonal,
     GlobalScale,
     HouseholderLinear,
@@ -39,6 +40,9 @@ FACTORIES = {
     "reverse": lambda s: Reverse(s),
     "fixed_orth": lambda s: FixedOrthogonal(s, seed=0),
     "fixed_orth64": lambda s: FixedOrthogonal(s, seed=0, dtype=torch.float64),
+    "cd": lambda s: CirculantDiagonalLinear(s),
+    "cd_unit": lambda s: CirculantDiagonalLinear(s, num_factors=3, unit_det=True),
+    "cd_m1_bias_clamped": lambda s: CirculantDiagonalLinear(s, num_factors=1, max_log_modulus=2.0, bias=True),
     "affine": lambda s: AffineFromMatrix(torch.randn(s[0], s[0]) + 2 * torch.eye(s[0]), torch.randn(s[0]), s),
 }
 

@@ -8,6 +8,22 @@ uses [semantic versioning](https://semver.org/).
 
 ### Added
 
+- **Circulant-diagonal channel mixing** (`CirculantDiagonalLinear` in
+  `cjd_flows.bijections.linear`, CDFlow, Feng and Liao, NeurIPS 2025,
+  arXiv:2510.25323): `W = D_1 C_2 D_3 ... D_{2m-1}` with `m` diagonal and
+  `m - 1` circulant factors, applied channel-wise; `O(mn)` parameters and
+  log-determinant, `O(mn log n)` forward and inverse via `rfft`/`irfft`.
+  Real and invertible (log-modulus plus sign or phase for every entry, `rfft`
+  half-spectrum with real DC/Nyquist terms); the log-moduli are bounded by
+  default (`max_log_modulus="auto"`, `M = 30 / (2m - 1)`) so no entry
+  underflows to 0 or overflows in float32 and `log_abs_det()` stays consistent
+  with the map (`max_log_modulus=None` opts out). Log-determinant over the
+  full spectrum, optional `unit_det` (zero-sum log-moduli), and certified bounds
+  on the condition number and the
+  Lipschitz constants (`condition_number_bound`, `log_norm_bounds`,
+  `max_condition_number`). Works with `merge_linear` and ONNX export with
+  `freeze_linear=True`. Micro-benchmark against `LULinear` in
+  `benchmarks/linear_layers.py`.
 - **Context-dependent super-level-set regions** (`cjd_flows.conformal_cond`,
   Super-Level-Set Regression, arXiv:2605.06210): `MahalanobisFrontier`
   (`G = ||L(x)(f(y; x) - mu(x))||^2`, zero-initialised so `G = ||z||^2`),
