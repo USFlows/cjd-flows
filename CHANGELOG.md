@@ -8,6 +8,23 @@ uses [semantic versioning](https://semver.org/).
 
 ### Added
 
+- **Conformal outlier testing with FDR control** (`cjd_flows.conformal`,
+  Bates, Candès, Lei, Romano, Sesia, Annals of Statistics 51(1), 2023,
+  arXiv:2104.08279): `bh_reject` (Benjamini-Hochberg, optional Storey
+  correction), `ccv_sequence` and `conformal_pvalue_ccv`
+  (calibration-conditional p-values with the generalized Simes or DKWM
+  sequence, valid with probability `1 - delta` over the calibration set), and
+  `conformal_outlier_test` (latent norm scores, marginal or conditional
+  p-values, BH), which returns the rejection mask together with the latent
+  radius `r` such that `reject == (scores > r)`: the rejection set is the
+  complement of one latent ball. Storey's `lambda` must lie on the grid
+  `K / (n + 1)` required by the paper's Theorem 3. The BH comparison
+  `p_(k) <= k alpha / m` is decided in exact rational arithmetic, so p-values
+  that tie with a threshold (the normal case on the conformal grid
+  `j / (n + 1)`) are rejected as BH prescribes. NaN scores raise `ValueError`
+  in the conformal p-value functions, including the existing
+  `conformal_pvalue`; `+inf` ranks above every finite score. New metric
+  `cjd_flows.scores.fdr_power` (false discovery proportion and power).
 - **Circulant-diagonal channel mixing** (`CirculantDiagonalLinear` in
   `cjd_flows.bijections.linear`, CDFlow, Feng and Liao, NeurIPS 2025,
   arXiv:2510.25323): `W = D_1 C_2 D_3 ... D_{2m-1}` with `m` diagonal and
@@ -72,6 +89,10 @@ uses [semantic versioning](https://semver.org/).
 
 ### Changed
 
+- `ConformalRegion` no longer slices a shared 1-D context vector `(c,)` into
+  batches as if it had one row per point (wrong or failing scores when the
+  data exceeded `batch_size`); 1-D contexts are read as `Flow._context`
+  reads them.
 - The `legacy` extra requires `pyro-ppl>=1.9.3`, the first release that works
   with torch 2.16, and no longer caps torch below 2.16. Pyro's JIT features
   are unavailable on torch 2.16; the legacy API does not use them.

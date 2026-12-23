@@ -19,7 +19,9 @@ Scores (:func:`anomaly_scores`):
   density region whose boundary passes through ``x`` (an HDR p-value is
   ``1 − hdr``).
 
-Metrics: :func:`auroc`, :func:`aupr`, :func:`fpr_at_tpr` in pure torch.
+Metrics: :func:`auroc`, :func:`aupr`, :func:`fpr_at_tpr` in pure torch, and
+:func:`fdr_power` (false discovery proportion and power of a rejection set,
+for the conformal outlier test of :mod:`cjd_flows.conformal`).
 """
 
 from __future__ import annotations
@@ -300,6 +302,44 @@ def fpr_at_tpr(scores_in: Tensor, scores_out: Tensor, tpr: float = 0.95) -> floa
     return float(fp[idx] / s_in.numel())
 
 
+def fdr_power(reject: Tensor, is_outlier: Tensor) -> Dict[str, float]:
+    """False discovery proportion and power of a set of rejections (outliers = positives).
+
+    For multiple-testing protocols such as
+    :func:`cjd_flows.conformal.conformal_outlier_test` (Bates et al.,
+    "Testing for outliers with conformal p-values", Annals of Statistics
+    2023, arXiv:2104.08279). The FDR is the expectation of ``fdp`` over
+    repeated draws; average ``fdp`` over replications to estimate it.
+
+    Args:
+        reject: boolean mask of flagged points, any shape.
+        is_outlier: boolean ground truth with the same shape.
+
+    Returns:
+        ``{"fdp", "power", "n_rejected"}`` with
+        ``fdp = #(reject & ~is_outlier) / max(1, #reject)`` (0 without
+        rejections) and ``power = #(reject & is_outlier) / #is_outlier``
+        (``nan`` if there are no outliers, because the power is undefined).
+    """
+    r = torch.as_tensor(reject).detach()
+    o = torch.as_tensor(is_outlier).detach()
+    if r.shape != o.shape:
+        raise ValueError(f"reject and is_outlier must have the same shape, got {tuple(r.shape)} and {tuple(o.shape)}")
+    for name, t in (("reject", r), ("is_outlier", o)):
+        if t.dtype != torch.bool and bool(((t != 0) & (t != 1)).any()):
+            raise ValueError(f"{name} must be boolean (or 0/1)")
+    r, o = r.bool().flatten().cpu(), o.bool().flatten().cpu()
+    n_rej = int(r.sum())
+    n_out = int(o.sum())
+    false = int((r & ~o).sum())
+    true = n_rej - false
+    return {
+        "fdp": false / max(1, n_rej),
+        "power": true / n_out if n_out else math.nan,
+        "n_rejected": float(n_rej),
+    }
+
+
 def detection_metrics(scores_in: Tensor, scores_out: Tensor, tpr: float = 0.95) -> Dict[str, float]:
     """``{"auroc", "aupr", "fpr@95"}`` (key uses ``round(100 * tpr)``)."""
     return {
@@ -350,6 +390,7 @@ __all__ = [
     "auroc",
     "batched_apply",
     "detection_metrics",
+    "fdr_power",
     "fpr_at_tpr",
     "latent_norm",
     "one_class_protocol",
