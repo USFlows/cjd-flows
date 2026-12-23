@@ -50,3 +50,12 @@ body:
     attributes:
       label: Test plan
       description: How to check it (check_bijection, constant log-det, comparison with the paper).
+  - type: textarea
+    id: complexity
+    attributes:
+      label: Complexity
+      description: >-
+        First line "Rating: low", "Rating: medium" or "Rating: high", then why
+        and the risks an implementer must watch for. A maintainer sets the
+        matching label complexity:* (low is implemented by Sonnet, the rest by
+        Opus).
