@@ -220,6 +220,15 @@ def test_condition_number_bound(n, unit_det, soft):
     assert CirculantDiagonalLinear(4, max_log_modulus=None).max_condition_number is None
 
 
+@pytest.mark.parametrize("m, M", [(2, 120.0), (32, 8.0)])
+def test_max_condition_number_overflow_is_inf(m, M):
+    # explicit large bounds are accepted opt-outs; inspecting them must not raise OverflowError
+    layer = CirculantDiagonalLinear((6,), num_factors=m, max_log_modulus=M)
+    assert layer.max_condition_number == math.inf
+    assert torch.isfinite(layer.condition_number_bound())  # identity init: bound is 1
+    assert layer.condition_number_bound().item() == pytest.approx(1.0)
+
+
 @pytest.mark.parametrize("n", [255, 256, 384])
 def test_float32_accuracy_large_n(n):
     layer = _randomize(CirculantDiagonalLinear((n, 2, 2), num_factors=2), scale=0.3, seed=n)
@@ -297,6 +306,20 @@ def test_argument_validation():
     for bad in (0, -1, 1.5):
         with pytest.raises(ValueError):
             CirculantDiagonalLinear(4, num_factors=bad)
-    for bad in (0.0, -1.0, float("inf"), float("nan"), "none", "AUTO"):
+    for bad in (0.0, -1.0, float("inf"), float("nan"), "none", "AUTO", 1e39, 701.0, 1e-46, 1e-7):
         with pytest.raises(ValueError):
             CirculantDiagonalLinear(4, max_log_modulus=bad)
+
+
+@pytest.mark.parametrize("soft", [True, False])
+@pytest.mark.parametrize("M", [1e-6, 700.0])
+def test_extreme_accepted_max_log_modulus_is_finite_in_float32(M, soft):
+    # regression: M = 1e39 / 1e-46 used to give NaN (soft) or a RuntimeError (hard) in float32
+    torch.manual_seed(0)
+    layer = CirculantDiagonalLinear(4, max_log_modulus=M, soft_clamp=soft)
+    x = torch.randn(3, 4)
+    y = layer(x)
+    assert y.dtype == torch.float32
+    assert torch.isfinite(y).all()
+    assert torch.isfinite(layer.log_abs_det()).all()
+    assert torch.allclose(layer.inverse(y), x, atol=1e-4)

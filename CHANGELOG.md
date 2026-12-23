@@ -19,12 +19,14 @@ uses [semantic versioning](https://semver.org/).
   `M = ln(1e4) / (2 (2m - 1))`, about 1.5 for `m = 2`), so the certified
   condition number is at most `1e4`, float32 round trips stay accurate and
   `log_abs_det()` stays consistent with the map; scale is left to `ActNorm`.
-  Larger float values or `max_log_modulus=None` opt out and can make float32
+  Larger float values (up to 700; values outside `[1e-6, 700]` raise
+  `ValueError`) or `max_log_modulus=None` opt out and can make float32
   round trips inaccurate. Log-determinant over the
   full spectrum, optional `unit_det` (zero-sum log-moduli), and certified bounds
   on the condition number and the
   Lipschitz constants (`condition_number_bound`, `log_norm_bounds`,
-  `max_condition_number`). Works with `merge_linear` and ONNX export with
+  `max_condition_number`, which is `inf` when the bound exceeds the float
+  range). Works with `merge_linear` and ONNX export with
   `freeze_linear=True`. Micro-benchmark against `LULinear` in
   `benchmarks/linear_layers.py`.
 - **Context-dependent super-level-set regions** (`cjd_flows.conformal_cond`,

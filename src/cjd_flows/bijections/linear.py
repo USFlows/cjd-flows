@@ -536,10 +536,11 @@ class CirculantDiagonalLinear(ChannelLinear):
             The projection shifts all log-moduli by the same amount, so the
             range within a factor, and with it the conditioning bound, is
             unchanged (but individual log-moduli may then leave ``[-M, M]``).
-        max_log_modulus: bound ``M > 0`` on every log-modulus; ``"auto"``
-            (default) is ``ln(1e4) / (2 (2m - 1))``, giving ``cond(W) <= 1e4``
-            (see above); larger values or ``None`` (no bound) can make float32
-            round trips inaccurate (see above).
+        max_log_modulus: bound ``M`` on every log-modulus, a float in
+            ``[1e-6, 700]`` (other values raise ``ValueError``; use ``None``
+            for no bound); ``"auto"`` (default) is ``ln(1e4) / (2 (2m - 1))``,
+            giving ``cond(W) <= 1e4`` (see above); larger values or ``None``
+            can make float32 round trips inaccurate (see above).
         soft_clamp: use the smooth clamp ``M tanh(s / M)`` instead of a hard
             clamp.
         bias: whether to learn a bias.
@@ -556,6 +557,10 @@ class CirculantDiagonalLinear(ChannelLinear):
     #: total log-modulus budget of ``max_log_modulus="auto"`` (``M = budget / (2m - 1)``),
     #: ``ln(1e4) / 2 ≈ 4.6`` so that :attr:`max_condition_number` ``= exp(2 budget) = 1e4``
     AUTO_LOG_MODULUS_BUDGET = math.log(AUTO_MAX_CONDITION_NUMBER) / 2
+    #: accepted range of a float ``max_log_modulus``; outside it the clamp is not
+    #: representable in float32 (NaN) and above ``ln(float64 max) ≈ 709`` it bounds nothing
+    MIN_LOG_MODULUS_BOUND = 1e-6
+    MAX_LOG_MODULUS_BOUND = 700.0
 
     def __init__(
         self,
@@ -575,8 +580,15 @@ class CirculantDiagonalLinear(ChannelLinear):
             if max_log_modulus != "auto":
                 raise ValueError(f"max_log_modulus must be a number, 'auto' or None, got {max_log_modulus!r}")
             max_log_modulus = self.AUTO_LOG_MODULUS_BUDGET / (2 * m - 1)
-        if max_log_modulus is not None and not (math.isfinite(max_log_modulus) and max_log_modulus > 0):
-            raise ValueError(f"max_log_modulus must be positive and finite, got {max_log_modulus!r}")
+        if max_log_modulus is not None and not (
+            math.isfinite(max_log_modulus) and self.MIN_LOG_MODULUS_BOUND <= max_log_modulus <= self.MAX_LOG_MODULUS_BOUND
+        ):
+            # Outside this range the clamp M tanh(s / M) is not representable in float32
+            # (M -> inf or 0 gives NaN) and a bound above ~709 no longer bounds exp anyway.
+            raise ValueError(
+                f"max_log_modulus must lie in [{self.MIN_LOG_MODULUS_BOUND}, {self.MAX_LOG_MODULUS_BOUND}] "
+                f"(use None for no bound), got {max_log_modulus!r}"
+            )
         self.num_factors = m
         self.unit_det = unit_det
         self.max_log_modulus = None if max_log_modulus is None else float(max_log_modulus)
@@ -728,10 +740,16 @@ class CirculantDiagonalLinear(ChannelLinear):
 
         Every one of the ``2m - 1`` factors has log-moduli in ``[-M, M]`` (the
         unit-det projection shifts all of them equally and keeps the ranges).
+        If the bound exceeds the float range (large explicit ``M`` or ``m``),
+        ``math.inf`` is returned instead of raising ``OverflowError``.
         """
         if self.max_log_modulus is None:
             return None
-        return math.exp(2 * self.max_log_modulus * (2 * self.num_factors - 1))
+        log_bound = 2 * self.max_log_modulus * (2 * self.num_factors - 1)
+        try:
+            return math.exp(log_bound)
+        except OverflowError:
+            return math.inf
 
     def extra_repr(self) -> str:
         return (
