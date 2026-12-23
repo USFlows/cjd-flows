@@ -96,7 +96,8 @@ uses [semantic versioning](https://semver.org/).
     (`--strict-mcp-config`), so a `.mcp.json` written by one session cannot
     start host processes in a later one; `.mcp.json` and `.claude/` are
     rejected in agent patches. Changes the reviewer makes outside its report
-    are undone.
+    (in the tree or in `.agent/`) are undone. The review collector
+    paginates all threads, comments and reviews.
 
 ## [1.1.0] - 2026-12-18
 
