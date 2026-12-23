@@ -695,9 +695,10 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if [ "$MODE" = revision ]; then
             git commit -m "Address review findings (#$ISSUE)" -m "Revised by the implementation agent ($MODEL, .github/workflows/implement.yml)."
-            # A fast-forward on top of the PR head; it fails (and changes
-            # nothing) if someone pushed to the branch since the agent started.
-            git push origin "HEAD:refs/heads/$branch"
+            # One commit on top of the PR head. The lease makes the push fail
+            # (and change nothing) if the branch moved, was reset or was
+            # deleted since the agent started.
+            git push --force-with-lease="refs/heads/$branch:$(git rev-parse HEAD~1)" origin "HEAD:refs/heads/$branch"
           else
             git commit -m "$title (#$ISSUE)" -m "Implemented by the implementation agent ($MODEL, .github/workflows/implement.yml)."
             git push --force origin "$branch"  # agent-owned branch; a fresh run replaces it
