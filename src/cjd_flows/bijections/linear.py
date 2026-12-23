@@ -30,7 +30,7 @@ Implementation notes:
 from __future__ import annotations
 
 import math
-from typing import List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -43,6 +43,7 @@ __all__ = [
     "LULinear",
     "HouseholderLinear",
     "OrthogonalLinear",
+    "CirculantDiagonalLinear",
     "ActNorm",
     "GlobalScale",
     "Shift",
@@ -453,6 +454,308 @@ class OrthogonalLinear(ChannelLinear):
 
     def extra_repr(self) -> str:
         return f"event_shape={self.event_shape}, method={self.method!r}"
+
+
+# --------------------------------------------------------------------------- circulant-diagonal
+class CirculantDiagonalLinear(ChannelLinear):
+    """Channel mixing by an alternating product of diagonal and circulant matrices.
+
+    Implements the invertible linear layer of CDFlow (Feng and Liao, "CDFlow:
+    Building Invertible Layers with Circulant and Diagonal Matrices",
+    NeurIPS 2025, arXiv:2510.25323, Sec. 2.2, Eq. 10):
+
+        W = D_1 C_2 D_3 ⋯ C_{2m-2} D_{2m-1}
+          = diag(d_1) circ(c_2) diag(d_3) ⋯ circ(c_{2m-2}) diag(d_{2m-1}),
+
+    with ``m = num_factors`` diagonal and ``m - 1`` circulant factors, applied
+    channel-wise at every spatial position (a 1x1 convolution, as in Appendix B
+    of the paper). Each circulant is diagonalized by the DFT,
+    ``circ(c) = F^{-1} diag(ĉ) F`` (Eq. 11), and is stored by its spectrum
+    ``ĉ``. Forward and inverse cost ``O(m n log n)`` per vector (``torch.fft``
+    along the channel dimension), the parameter count and the log-determinant
+    ``O(m n)`` (Table 1). The paper uses ``m = 2`` (``W = D C D``) throughout.
+
+    **Parametrization (invertible and real).** The paper does
+    not say how the entries are kept nonzero or the circulants real. Here every
+    entry is ``sign · exp(log_modulus)`` (diagonals, and the DC and, for even
+    ``n``, Nyquist frequency of each circulant; signs are fixed ``±1`` buffers)
+    or ``exp(log_modulus + i·phase)`` (the interior frequencies). Only the
+    ``rfft`` half-spectrum ``k = 0, …, ⌊n/2⌋`` is stored; the other half is its
+    complex conjugate, so every circulant is real. In exact arithmetic no
+    parameter value can make an entry zero, but in floating point an
+    ill-conditioned ``W`` is not invertible in practice: with a condition
+    number beyond about ``1 / eps`` (float32: ``eps ≈ 1.2e-7``, i.e. about
+    ``e^{16}``) rounding merges directions of the input, the round trip
+    ``inverse(forward(x))`` is inaccurate and the materialized matrix no
+    longer has the determinant :meth:`log_abs_det` reports (computed in closed
+    form from the log-moduli, which stays finite and "correct" for the exact
+    map). Therefore the log-moduli are bounded **by default**, chosen for the
+    working precision: ``max_log_modulus="auto"`` uses
+    ``M = ln(1e4) / (2 (2m - 1))`` (``≈ 1.5`` for ``m = 2``), so the
+    certified :attr:`max_condition_number` is ``1e4`` for all parameter
+    values, and float32 round trips keep about three significant digits in
+    the worst case. That suffices for a mixing layer: overall scale is the job
+    of :class:`ActNorm`. A float ``max_log_modulus`` larger than the default,
+    or ``None`` (no bound), are opt-outs; they can make float32 round trips
+    inaccurate (and with ``None`` ``exp`` can under-/overflow), so
+    invertibility and the agreement of :meth:`log_abs_det` with the map then
+    hold only as long as the user keeps the parameters well conditioned.
+
+    **Log-determinant.** ``det(AB) = det A det B`` and the eigenvalues of a
+    circulant are its spectrum (Sec. 3.1, Eqs. 12-15), so
+
+        log|det W| = Σ_diag Σ_i log|d_i| + Σ_circ Σ_{k=0}^{n-1} log|ĉ_k|,
+
+    where in the full spectrum each interior frequency ``0 < k < n/2`` occurs
+    twice (as ``ĉ_k`` and ``conj(ĉ_k) = ĉ_{n-k}``) and the DC and Nyquist
+    frequencies once. The value depends only on the parameters, never on the
+    input, and is multiplied by ``n_spatial`` like every channel-wise layer.
+    (Eq. 15 of the paper swaps the index ranges of the two sums; the factor
+    counts of Eq. 12 are used here.)
+
+    **Conditioning.** Diagonal and circulant matrices are normal, so the
+    singular values of a factor are the moduli of its entries / spectrum and
+    ``cond(W) <= Π_factors max|·| / min|·|``. :meth:`log_norm_bounds` and
+    :meth:`condition_number_bound` return these certified bounds for the
+    current parameters; with ``max_log_modulus = M`` every log-modulus lies in
+    ``[-M, M]`` and :attr:`max_condition_number` ``= exp(2 M (2m - 1))`` holds
+    for all parameter values.
+
+    Expressiveness: the paper gives no theorem for fixed ``m``; it refers to
+    Huhtanen and Perämäki (2015), by which every matrix is such a product with
+    at most ``2n - 1`` factors. With small ``m`` the layer is a strongly
+    restricted family (about ``(2m - 1) n`` parameters against ``n²``).
+
+    Args:
+        event_shape: ``(C, *spatial)`` or ``(D,)``.
+        num_factors: number ``m >= 1`` of diagonal factors (``m - 1`` circulant
+            factors); ``m = 1`` is a diagonal layer.
+        unit_det: if ``True`` the multiplicity-weighted mean of all
+            log-moduli is subtracted from each of them, so ``|det W| = 1``
+            exactly (the zero-sum trick of :class:`ActNorm` / :class:`LULinear`).
+            The projection shifts all log-moduli by the same amount, so the
+            range within a factor, and with it the conditioning bound, is
+            unchanged (but individual log-moduli may then leave ``[-M, M]``).
+        max_log_modulus: bound ``M`` on every log-modulus, a float in
+            ``[1e-6, 700]`` (other values raise ``ValueError``; use ``None``
+            for no bound); ``"auto"`` (default) is ``ln(1e4) / (2 (2m - 1))``,
+            giving ``cond(W) <= 1e4`` (see above); larger values or ``None``
+            can make float32 round trips inaccurate (see above).
+        soft_clamp: use the smooth clamp ``M tanh(s / M)`` instead of a hard
+            clamp.
+        bias: whether to learn a bias.
+
+    Note:
+        Not every ONNX exporter / runtime supports the real FFT; export flows
+        containing this layer with ``freeze_linear=True`` (the default of
+        :func:`~cjd_flows.export.to_onnx`), which replaces it by its dense
+        matrix via :func:`merge_linear`.
+    """
+
+    #: largest guaranteed condition number of ``max_log_modulus="auto"``
+    AUTO_MAX_CONDITION_NUMBER = 1e4
+    #: total log-modulus budget of ``max_log_modulus="auto"`` (``M = budget / (2m - 1)``),
+    #: ``ln(1e4) / 2 ≈ 4.6`` so that :attr:`max_condition_number` ``= exp(2 budget) = 1e4``
+    AUTO_LOG_MODULUS_BUDGET = math.log(AUTO_MAX_CONDITION_NUMBER) / 2
+    #: accepted range of a float ``max_log_modulus``; outside it the clamp is not
+    #: representable in float32 (NaN) and above ``ln(float64 max) ≈ 709`` it bounds nothing
+    MIN_LOG_MODULUS_BOUND = 1e-6
+    MAX_LOG_MODULUS_BOUND = 700.0
+
+    def __init__(
+        self,
+        event_shape: ShapeLike,
+        num_factors: int = 2,
+        unit_det: bool = False,
+        max_log_modulus: Union[float, str, None] = "auto",
+        soft_clamp: bool = True,
+        bias: bool = False,
+    ):
+        super().__init__(event_shape)
+        if int(num_factors) != num_factors or num_factors < 1:
+            raise ValueError(f"num_factors must be an integer >= 1, got {num_factors!r}")
+        n = self.channels
+        m = int(num_factors)
+        if isinstance(max_log_modulus, str):
+            if max_log_modulus != "auto":
+                raise ValueError(f"max_log_modulus must be a number, 'auto' or None, got {max_log_modulus!r}")
+            max_log_modulus = self.AUTO_LOG_MODULUS_BUDGET / (2 * m - 1)
+        if max_log_modulus is not None and not (
+            math.isfinite(max_log_modulus) and self.MIN_LOG_MODULUS_BOUND <= max_log_modulus <= self.MAX_LOG_MODULUS_BOUND
+        ):
+            # Outside this range the clamp M tanh(s / M) is not representable in float32
+            # (M -> inf or 0 gives NaN) and a bound above ~709 no longer bounds exp anyway.
+            raise ValueError(
+                f"max_log_modulus must lie in [{self.MIN_LOG_MODULUS_BOUND}, {self.MAX_LOG_MODULUS_BOUND}] "
+                f"(use None for no bound), got {max_log_modulus!r}"
+            )
+        self.num_factors = m
+        self.unit_det = unit_det
+        self.max_log_modulus = None if max_log_modulus is None else float(max_log_modulus)
+        self.soft_clamp = soft_clamp
+        self.volume_preserving = unit_det
+
+        n_freq = n // 2 + 1  # rfft half-spectrum
+        n_interior = (n - 1) // 2  # complex frequencies 0 < k < n/2
+        n_real = n_freq - n_interior  # DC, and Nyquist for even n
+        # identity at initialization: all log-moduli 0, signs +1, phases 0
+        self.diag_log_modulus = nn.Parameter(torch.zeros(m, n))
+        self.freq_log_modulus = nn.Parameter(torch.zeros(m - 1, n_freq))
+        self.freq_phase = nn.Parameter(torch.zeros(m - 1, n_interior))
+        self.register_buffer("diag_sign", torch.ones(m, n))
+        self.register_buffer("freq_sign", torch.ones(m - 1, n_real))
+        self.bias_ = nn.Parameter(torch.zeros(n)) if bias else None
+
+    # -- parametrization ------------------------------------------------------
+    def _multiplicity(self, ref: Tensor) -> Tensor:
+        """Multiplicity of each half-spectrum frequency in the full spectrum (sums to ``n``)."""
+        n = self.channels
+        w = ref.new_full((n // 2 + 1,), 2.0)
+        w[0] = 1.0
+        if n % 2 == 0:
+            w[-1] = 1.0
+        return w
+
+    def log_moduli(self) -> Tuple[Tensor, Tensor]:
+        """Effective log-moduli after clamping and (optional) unit-det projection.
+
+        Returns:
+            ``(diag, freq)`` of shapes ``(m, n)`` (``log|d_i|`` of the diagonal
+            factors ``D_1, D_3, …``) and ``(m - 1, ⌊n/2⌋ + 1)`` (``log|ĉ_k|`` of
+            the half-spectra of the circulant factors ``C_2, C_4, …``).
+        """
+        M = self.max_log_modulus
+        s = _soft_clamp(self.diag_log_modulus, M, self.soft_clamp)
+        t = _soft_clamp(self.freq_log_modulus, M, self.soft_clamp)
+        if self.unit_det:
+            w = self._multiplicity(t)
+            total = s.sum() + (t * w).sum()
+            mean = total / ((2 * self.num_factors - 1) * self.channels)
+            s, t = s - mean, t - mean
+        return s, t
+
+    def diagonals(self) -> Tensor:
+        """The diagonal entries ``d_1, d_3, …, d_{2m-1}`` as an ``(m, n)`` tensor."""
+        s, _ = self.log_moduli()
+        return self.diag_sign * s.exp()
+
+    def _unit_spectrum(self) -> Tensor:
+        """``ĉ / |ĉ|`` of the half-spectra, ``(m - 1, ⌊n/2⌋ + 1)`` complex; DC/Nyquist exactly real."""
+        sign = self.freq_sign.to(self.freq_phase.dtype)
+        dc = sign[:, :1]
+        nyq = sign[:, 1:]  # empty for odd n
+        # layout of the half-spectrum: [DC, 0 < k < n/2, Nyquist (even n)]
+        re = torch.cat([dc, self.freq_phase.cos(), nyq], dim=1)
+        im = torch.cat([torch.zeros_like(dc), self.freq_phase.sin(), torch.zeros_like(nyq)], dim=1)
+        return torch.complex(re, im)
+
+    def spectra(self) -> Tensor:
+        """Half-spectra ``ĉ_k`` (``k = 0, …, ⌊n/2⌋``) of the circulants, ``(m - 1, ⌊n/2⌋ + 1)`` complex."""
+        _, t = self.log_moduli()
+        return t.exp() * self._unit_spectrum()
+
+    # -- maps -----------------------------------------------------------------
+    def _matvec(self, x: Tensor, inverse: bool) -> Tensor:
+        """``W x`` (or ``W^{-1} x``) without bias, along dim 1 of ``x``."""
+        n = self.channels
+        m = self.num_factors
+        s, t = self.log_moduli()
+        sign = self.diag_sign
+        if inverse:
+            d = sign * (-s).exp()  # 1/d, never formed by division
+            c = (-t).exp() * self._unit_spectrum().conj()  # 1/ĉ
+            order_d = range(m)
+        else:
+            d = sign * s.exp()
+            c = t.exp() * self._unit_spectrum()
+            order_d = range(m - 1, -1, -1)
+        # 0-based: W = D_0 C_0 D_1 C_1 ... D_{m-1}: forward applies D_{m-1} first;
+        # W^{-1} = D_{m-1}^{-1} ... C_0^{-1} D_0^{-1} applies D_0^{-1} first.
+        for step, j in enumerate(order_d):
+            if step > 0:
+                # forward: C_j sits between D_j and D_{j+1}; inverse: C_{j-1} between D_{j-1} and D_j
+                ck = c[j - 1 if inverse else j].view(1, -1, *([1] * (x.dim() - 2)))
+                x = torch.fft.irfft(torch.fft.rfft(x, dim=1) * ck, n=n, dim=1)
+            x = x * _channel_view(d[j], x)
+        return x
+
+    def forward(self, x: Tensor, context: Optional[Tensor] = None) -> Tensor:
+        y = self._matvec(x, inverse=False)
+        if self.bias_ is not None:
+            y = y + _channel_view(self.bias_, y)
+        return y
+
+    def inverse(self, z: Tensor, context: Optional[Tensor] = None) -> Tensor:
+        if self.bias_ is not None:
+            z = z - _channel_view(self.bias_, z)
+        return self._matvec(z, inverse=True)
+
+    def weight(self) -> Tensor:
+        p = self.diag_log_modulus
+        eye = torch.eye(self.channels, device=p.device, dtype=p.dtype)
+        # row j of the result is W e_j, i.e. the result is W^T
+        return self._matvec(eye, inverse=False).T
+
+    def inverse_weight(self) -> Tensor:
+        p = self.diag_log_modulus
+        eye = torch.eye(self.channels, device=p.device, dtype=p.dtype)
+        return self._matvec(eye, inverse=True).T
+
+    def bias(self) -> Optional[Tensor]:
+        return self.bias_
+
+    def log_abs_det_weight(self) -> Tensor:
+        s, t = self.log_moduli()
+        return s.sum() + (t * self._multiplicity(t)).sum()
+
+    # -- conditioning ---------------------------------------------------------
+    def log_norm_bounds(self) -> Tuple[Tensor, Tensor]:
+        """Certified bounds on ``log‖W‖₂`` and ``log‖W^{-1}‖₂`` for the current parameters.
+
+        Each factor is normal, so its spectral norm is the largest modulus of
+        its entries (diagonal) or spectrum (circulant), and the norm of its
+        inverse is one over the smallest; the bounds follow from
+        submultiplicativity. They are also bounds on the Lipschitz constants
+        of the layer and its inverse (the bias does not change them).
+
+        Returns:
+            ``(log_lip, log_lip_inv)``, two 0-dim tensors.
+        """
+        s, t = self.log_moduli()
+        log_lip = s.amax(dim=1).sum()
+        log_lip_inv = -s.amin(dim=1).sum()
+        if t.shape[0] > 0:
+            log_lip = log_lip + t.amax(dim=1).sum()
+            log_lip_inv = log_lip_inv - t.amin(dim=1).sum()
+        return log_lip, log_lip_inv
+
+    def condition_number_bound(self) -> Tensor:
+        """Certified upper bound on ``cond₂(W)`` for the current parameters (0-dim)."""
+        a, b = self.log_norm_bounds()
+        return (a + b).exp()
+
+    @property
+    def max_condition_number(self) -> Optional[float]:
+        """``exp(2 M (2m - 1))``: bound on ``cond₂(W)`` for all parameter values (``None`` if ``M`` is unset).
+
+        Every one of the ``2m - 1`` factors has log-moduli in ``[-M, M]`` (the
+        unit-det projection shifts all of them equally and keeps the ranges).
+        If the bound exceeds the float range (large explicit ``M`` or ``m``),
+        ``math.inf`` is returned instead of raising ``OverflowError``.
+        """
+        if self.max_log_modulus is None:
+            return None
+        log_bound = 2 * self.max_log_modulus * (2 * self.num_factors - 1)
+        try:
+            return math.exp(log_bound)
+        except OverflowError:
+            return math.inf
+
+    def extra_repr(self) -> str:
+        return (
+            f"event_shape={self.event_shape}, num_factors={self.num_factors}, unit_det={self.unit_det}, "
+            f"max_log_modulus={self.max_log_modulus}"
+        )
 
 
 # --------------------------------------------------------------------------- ActNorm

@@ -32,7 +32,7 @@ See `src/cjd_flows/core.py`:
 |---|---|
 | `core.py` | Contract, `Chain`, `Flow`, `StandardNormal` |
 | `testing.py` | `check_bijection`, `jacobian_log_abs_det`, `check_flow_normalization` |
-| `bijections/linear.py` | LU (free / SL(n) unit-det), Householder (efficient), orthogonal (Cayley / matrix-exp), ActNorm (free or zero-sum log-scale), `GlobalScale`, `Shift` (per-coordinate bias, det 1, data init), permutations, all applied channel-wise ("one-star conv") |
+| `bijections/linear.py` | LU (free / SL(n) unit-det), Householder (efficient), orthogonal (Cayley / matrix-exp), circulant-diagonal (CDFlow, FFT; log-moduli bounded by default so that `cond(W) <= 1e4`, which keeps float32 round trips accurate, overall scale being ActNorm's job), ActNorm (free or zero-sum log-scale), `GlobalScale`, `Shift` (per-coordinate bias, det 1, data init), permutations, all applied channel-wise ("one-star conv") |
 | `bijections/coupling.py` | Additive masked coupling (checkerboard / channel / custom mask), split coupling (channel/spatial, Jet-style), GIN coupling (zero-sum log-scale, bounded) |
 | `bijections/autoregressive.py` | Autoregressive layers with det = 1: MADE shifts (vectors), causal convolutions, causal transformer over tokens |
 | `bijections/reshape.py` | Squeeze (space-to-depth), Haar wavelet (orthonormal), Patchify |
