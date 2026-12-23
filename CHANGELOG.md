@@ -92,6 +92,11 @@ uses [semantic versioning](https://semver.org/).
   - **Complexity routing:** the scout (now Opus) rates each proposal
     `low`/`medium`/`high` and the file job sets the label `complexity:*`;
     `low` is implemented by Sonnet, everything else by Opus.
+  - Every agent session loads only the sandbox MCP server
+    (`--strict-mcp-config`), so a `.mcp.json` written by one session cannot
+    start host processes in a later one; `.mcp.json` and `.claude/` are
+    rejected in agent patches. Changes the reviewer makes outside its report
+    are undone.
 
 ## [1.1.0] - 2026-12-18
 

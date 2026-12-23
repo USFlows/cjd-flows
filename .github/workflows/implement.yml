@@ -40,7 +40,9 @@
 # before sbx clears the environment. Without the sandbox, code the agent runs (or a prompt injection from a
 # fetched page) could read the Claude token from /proc/<pid>/environ and send
 # it out. Claude's own file tools are limited to the workspace by permission
-# rules (settings below). The sandbox is self-tested on the runner before the
+# rules (settings below), and --strict-mcp-config loads only the sbx server
+# (a `.mcp.json` written by one session must not start host processes in a
+# later one). The sandbox is self-tested on the runner before the
 # agent starts (.github/agent/sbx-selftest.sh); if a check fails, the run
 # stops. The sandbox, its scripts and the review checklist always come from
 # develop, also in revision mode (the PR branch may carry older versions).
@@ -248,9 +250,9 @@ jobs:
               repository(owner: $owner, name: $name) {
                 pullRequest(number: $pr) {
                   commits(last: 1) { nodes { commit { committedDate } } }
-                  reviewThreads(first: 100) { nodes {
+                  reviewThreads(last: 100) { pageInfo { hasPreviousPage } nodes {
                     isResolved isOutdated path line originalLine
-                    comments(first: 30) { nodes { author { login __typename } authorAssociation body createdAt } } } }
+                    comments(first: 50) { totalCount nodes { author { login __typename } authorAssociation body createdAt } } } }
                   reviews(last: 50) { nodes { author { login } authorAssociation body submittedAt } }
                   comments(last: 50) { nodes { author { login } authorAssociation body createdAt } }
                 } } }' > "$RUNNER_TEMP/review.json"
@@ -265,6 +267,11 @@ jobs:
           def who(c):
               return (c.get("author") or {}).get("login", "ghost")
           head_date = pr["commits"]["nodes"][0]["commit"]["committedDate"]
+          # Fail rather than hand over an incomplete review.
+          if pr["reviewThreads"]["pageInfo"]["hasPreviousPage"]:
+              sys.exit("more than 100 review threads; resolve or summarise them in a PR comment")
+          if any(t["comments"]["totalCount"] > len(t["comments"]["nodes"]) for t in pr["reviewThreads"]["nodes"]):
+              sys.exit("a review thread has more than 50 comments; summarise it in a PR comment")
           out, n = ["# Review findings to address\n"], 0
           for t in pr["reviewThreads"]["nodes"]:
               comments = t["comments"]["nodes"]
@@ -305,6 +312,7 @@ jobs:
             --permission-mode default
             --setting-sources user
             --mcp-config ${{ runner.temp }}/sbx-mcp.json
+            --strict-mcp-config
             --allowedTools "Read,Glob,Grep,Edit(./**),WebSearch,WebFetch,mcp__sbx__run"
           prompt: |
             You are the implementation agent of the repository ${{ github.repository }}.
@@ -366,6 +374,7 @@ jobs:
             --permission-mode default
             --setting-sources user
             --mcp-config ${{ runner.temp }}/sbx-mcp.json
+            --strict-mcp-config
             --allowedTools "Read,Glob,Grep,Edit(./**),WebSearch,WebFetch,mcp__sbx__run"
           prompt: |
             You are the implementation agent of the repository ${{ github.repository }}.
@@ -418,6 +427,9 @@ jobs:
           git add -A
           git diff --cached "$base" > "$RUNNER_TEMP/change.diff"
           git diff --cached --stat "$base"
+          # Snapshot of the tree: the reviewer may only write its report, but
+          # mcp__sbx__run can write to the workspace.
+          git write-tree > "$RUNNER_TEMP/pre_review_tree"
           git reset -q
           rm -f .agent/review.md .agent/change.diff
           cp "$RUNNER_TEMP/change.diff" .agent/change.diff
@@ -435,6 +447,7 @@ jobs:
             --permission-mode default
             --setting-sources user
             --mcp-config ${{ runner.temp }}/sbx-mcp.json
+            --strict-mcp-config
             --allowedTools "Read,Glob,Grep,Edit(./.agent/review.md),WebSearch,WebFetch,mcp__sbx__run"
           prompt: |
             You are the code reviewer of the repository ${{ github.repository }}. An
@@ -474,6 +487,16 @@ jobs:
       - name: Read the review
         id: review
         run: |
+          if [ -L .agent ] || [ ! -d .agent ]; then echo "::error::.agent is not a directory"; exit 1; fi
+          # Undo any change the reviewer made outside .agent/ (ignored by git).
+          tree=$(cat "$RUNNER_TEMP/pre_review_tree")
+          git add -A
+          if [ "$(git write-tree)" != "$tree" ]; then
+            echo "::warning::the reviewer changed files; restoring the implementer's tree"
+            git diff --cached --stat "$tree"
+            git read-tree --reset -u "$tree"
+          fi
+          git reset -q
           python3 -I - <<'EOF' >> "$GITHUB_OUTPUT"
           import os, re, shutil, sys
           p = ".agent/review.md"
@@ -501,6 +524,7 @@ jobs:
             --permission-mode default
             --setting-sources user
             --mcp-config ${{ runner.temp }}/sbx-mcp.json
+            --strict-mcp-config
             --allowedTools "Read,Glob,Grep,Edit(./**),WebSearch,WebFetch,mcp__sbx__run"
           prompt: |
             You are the implementation agent of the repository ${{ github.repository }}.
@@ -547,8 +571,15 @@ jobs:
           fi
           if [ -f "$RUNNER_TEMP/internal_review.md" ]; then cp "$RUNNER_TEMP/internal_review.md" "$RUNNER_TEMP/out/"; fi
           git add -A
-          if git diff --cached --quiet; then echo "::error::the agent made no changes"; exit 1; fi
-          git diff --cached --name-only --no-renames -z | python3 -I -c 'import re, sys; bad = [p for p in sys.stdin.buffer.read().decode("utf-8", "surrogateescape").split("\0") if re.match(r"\.github/|pyproject\.toml$|uv\.lock$", p)]; print(*bad, sep="\n"); sys.exit(1 if bad else 0)' \
+          if git diff --cached --quiet; then
+            # A revision may reject every finding: publish the reply only.
+            if [ "$MODE" = revision ]; then
+              echo "::notice::no code changes; only the reply and the description are published"
+              : > "$RUNNER_TEMP/out/agent.patch"; exit 0
+            fi
+            echo "::error::the agent made no changes"; exit 1
+          fi
+          git diff --cached --name-only --no-renames -z | python3 -I -c 'import re, sys; bad = [p for p in sys.stdin.buffer.read().decode("utf-8", "surrogateescape").split("\0") if re.match(r"\.github/|\.claude/|\.mcp\.json$|pyproject\.toml$|uv\.lock$", p)]; print(*bad, sep="\n"); sys.exit(1 if bad else 0)' \
             || { echo "::error::the agent changed files it must not touch (listed above)"; exit 1; }
           git diff --cached --stat
           git diff --cached --binary > "$RUNNER_TEMP/out/agent.patch"
@@ -600,10 +631,16 @@ jobs:
         run: |
           branch="agent/issue-$ISSUE"
           title=$(gh issue view "$ISSUE" --json title -q .title | sed 's/^Proposal: *//')
+          printf '%s' "$title" > "$RUNNER_TEMP/title.txt"
+          if [ ! -s "$RUNNER_TEMP/out/agent.patch" ]; then
+            [ "$MODE" = revision ] || { echo "::error::empty patch"; exit 1; }
+            echo "no code changes; nothing to push"; echo "pushed=false" >> "$GITHUB_ENV"; exit 0
+          fi
+          echo "pushed=true" >> "$GITHUB_ENV"
           git switch -c "$branch"
           git apply --index "$RUNNER_TEMP/out/agent.patch"
           # Check again here: the agent's runner could have altered the first check.
-          git diff --cached --name-only --no-renames -z | python3 -I -c 'import re, sys; bad = [p for p in sys.stdin.buffer.read().decode("utf-8", "surrogateescape").split("\0") if re.match(r"\.github/|pyproject\.toml$|uv\.lock$", p)]; print(*bad, sep="\n"); sys.exit(1 if bad else 0)' \
+          git diff --cached --name-only --no-renames -z | python3 -I -c 'import re, sys; bad = [p for p in sys.stdin.buffer.read().decode("utf-8", "surrogateescape").split("\0") if re.match(r"\.github/|\.claude/|\.mcp\.json$|pyproject\.toml$|uv\.lock$", p)]; print(*bad, sep="\n"); sys.exit(1 if bad else 0)' \
             || { echo "::error::the patch changes files the agent must not touch (listed above)"; exit 1; }
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -616,7 +653,6 @@ jobs:
             git commit -m "$title (#$ISSUE)" -m "Implemented by the implementation agent ($MODEL, .github/workflows/implement.yml)."
             git push --force origin "$branch"  # agent-owned branch; a fresh run replaces it
           fi
-          printf '%s' "$title" > "$RUNNER_TEMP/title.txt"
 
       - name: Hand over to the maintainer
         # The USFlows organization does not allow GitHub Actions to create pull
@@ -647,8 +683,10 @@ jobs:
           EOF
               gh pr comment "$branch" --body-file "$RUNNER_TEMP/response.md"
             fi
-            gh workflow run testing.yml --ref "$branch"
-            gh workflow run docs.yml --ref "$branch"
+            if [ "$pushed" = true ]; then
+              gh workflow run testing.yml --ref "$branch"
+              gh workflow run docs.yml --ref "$branch"
+            fi
             gh issue comment "$ISSUE" --body "The implementation agent ($MODEL, $MODE mode) updated \`$branch\` and the description of $pr. Run: $RUN_URL"
             exit 0
           fi
