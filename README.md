@@ -31,6 +31,7 @@ level-set geometry intact.
 ![PyTorch](https://img.shields.io/badge/PyTorch-EE4C2C?logo=pytorch&logoColor=white)
 ![ONNX](https://img.shields.io/badge/ONNX-005CED?logo=onnx&logoColor=white)
 [![Docs](https://github.com/USFlows/cjd-flows/actions/workflows/docs.yml/badge.svg)](https://usflows.github.io/cjd-flows/)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25764654.svg)](https://doi.org/10.5281/zenodo.25764654)
 
 **Documentation:** <https://usflows.github.io/cjd-flows/> (API reference and
 tutorials).
@@ -336,6 +337,11 @@ For uniformly scaling flows in anomaly detection and one-class classification,
 please also cite:
 
 > Abu Zaid, F., Katzke, T., Müller, E., and Neider, D. (2025). On Uniformly Scaling Flows: A Density-Aligned Approach to Deep One-Class Classification. arXiv:2510.09452. https://arxiv.org/abs/2510.09452
+
+To cite the software itself (for example a specific version used in an
+experiment), use its Zenodo DOI [10.5281/zenodo.25764654](https://doi.org/10.5281/zenodo.25764654),
+which always resolves to the latest version; each release also has its own
+version DOI on that page.
 
 GitHub citation support and downloadable formats:
 
