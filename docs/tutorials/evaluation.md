@@ -64,7 +64,8 @@ level for `n = 3`, `D = 2`), so for `n < 20` the default switches to the exact
 Monte-Carlo p-value (`method="mc"`; pass `seed` for reproducibility).
 For other `p`, sign symmetry still gives `E v = 0` and `E vv' = I / D`, and
 the p-values are simulated exactly from the base's direction law
-(`method="mc"`).
+(`method="mc"`). In one dimension the directions are signs, and the default
+Rayleigh p-value is the exact binomial sign-test p-value.
 
 {meth}`~cjd_flows.evaluation.RadialFlowEvaluator.test_spherical_symmetry`
 combines a Kolmogorov-Smirnov test of the latent norms against the base norm

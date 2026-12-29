@@ -37,7 +37,7 @@ try:
     import matplotlib.pyplot as plt
     import scipy.stats as stats
     from scipy.special import logsumexp
-    from scipy.stats import binomtest, chi2, ks_2samp, norm, wasserstein_distance, wilcoxon
+    from scipy.stats import binom, binomtest, chi2, ks_2samp, norm, wasserstein_distance, wilcoxon
     from sklearn.neighbors import KernelDensity
 except ImportError as e:  # pragma: no cover - depends on the environment
     raise ImportError('cjd_flows.evaluation needs the "eval" extra: pip install "cjd-flows[eval]"') from e
@@ -102,8 +102,14 @@ def _unit_directions(latents: np.ndarray) -> np.ndarray:
     return z / norms
 
 
-def _sobolev_sums(v: np.ndarray) -> tuple:
-    """``(s1, s2) = (||sum_i v_i||^2, sum_{i,j} (v_i'v_j)^2)`` of unit vectors ``v`` ``(n, D)``.
+def _direction_sum_sq(v: np.ndarray) -> float:
+    """``s1 = ||sum_i v_i||^2 = sum_{i,j} v_i'v_j`` of unit vectors ``v`` ``(n, D)``, in ``O(nD)``."""
+    total = v.sum(axis=0)
+    return float(total @ total)
+
+
+def _inner_sq_sum(v: np.ndarray) -> float:
+    """``s2 = sum_{i,j} (v_i'v_j)^2`` of unit vectors ``v`` ``(n, D)``, in ``O(nD min(n, D))``.
 
     ``s2 = ||V'V||_F^2 = ||VV'||_F^2``: the ``D x D`` scatter matrix is used
     if ``D <= n``, otherwise the Gram matrix in row blocks of at most
@@ -111,8 +117,6 @@ def _sobolev_sums(v: np.ndarray) -> tuple:
     ``O(nD)``.
     """
     n, d = v.shape
-    total = v.sum(axis=0)
-    s1 = float(total @ total)
     if d <= n:
         s2 = float(np.sum(np.square(v.T @ v)))
     else:
@@ -120,7 +124,7 @@ def _sobolev_sums(v: np.ndarray) -> tuple:
         s2 = 0.0
         for start in range(0, n, rows):
             s2 += float(np.sum(np.square(v[start:start + rows] @ v.T)))
-    return s1, s2
+    return s2
 
 
 def _top_scatter_eigenvalue(v: np.ndarray) -> float:
@@ -135,14 +139,33 @@ def _top_scatter_eigenvalue(v: np.ndarray) -> float:
     return float(eigsh(op, k=1, which="LA", v0=np.full(d, d**-0.5), return_eigenvectors=False)[0]) / n
 
 
-def _rayleigh_from_sums(s1: float, s2: float, n: int, d: int) -> float:
-    """Rayleigh statistic ``R = (D/n) sum_{i,j} v_i'v_j = D n ||v_bar||^2``."""
-    return d * s1 / n
+def _rayleigh_statistic(v: np.ndarray) -> float:
+    """Rayleigh statistic ``R = (D/n) sum_{i,j} v_i'v_j = D n ||v_bar||^2``, in ``O(nD)``."""
+    n, d = v.shape
+    return d * _direction_sum_sq(v) / n
 
 
-def _bingham_from_sums(s1: float, s2: float, n: int, d: int) -> float:
+def _bingham_statistic(v: np.ndarray) -> float:
     """Bingham statistic ``Q = n D (D+2)/2 (tr S^2 - 1/D)`` with ``n^2 tr S^2 = s2``."""
-    return d * (d + 2) / (2.0 * n) * (s2 - n * n / d)
+    n, d = v.shape
+    return d * (d + 2) / (2.0 * n) * (_inner_sq_sum(v) - n * n / d)
+
+
+def _sign_rayleigh_p_value(v: np.ndarray) -> float:
+    """Exact p-value of the Rayleigh test for ``D = 1``.
+
+    In one dimension the directions are signs ``+-1``, i.i.d. symmetric under
+    every radial law, and ``R = S^2 / n`` with ``S = sum_i v_i = 2B - n``,
+    ``B ~ Bin(n, 1/2)``. The p-value ``P(|S'| >= |S|)`` is the two-sided
+    binomial sign-test p-value; no continuous approximation is calibrated for
+    this discrete law.
+    """
+    n = v.shape[0]
+    s = int(round(abs(float(v.sum()))))
+    if s == 0:
+        return 1.0
+    upper = (n + s) // 2  # n + s is even
+    return float(min(1.0, binom.sf(upper - 1, n, 0.5) + binom.cdf(n - upper, n, 0.5)))
 
 
 def _rayleigh_null_moments(n: int, d: int) -> tuple:
@@ -402,6 +425,15 @@ class RadialFlowEvaluator:
         if math.isinf(self.p):
             g = rng.uniform(-1.0, 1.0, size=(n, d))
             return g / np.abs(g).max(axis=1, keepdims=True)
+        signs, log_abs = self._simulate_lp_log_directions(n, d, rng)
+        return signs * np.exp(log_abs)
+
+    def _simulate_lp_log_directions(self, n, d, rng):
+        """``(signs, log|x|)`` of exact cone-measure samples ``x`` on the Lp unit sphere (finite ``p``).
+
+        The log-magnitudes stay finite where ``|x|`` itself underflows (small
+        ``p``, large ``d``: coordinates around ``1e-300`` and below).
+        """
         # i.i.d. coordinates x_i with density proportional to exp(-|x|^p), so
         # |x_i|^p = G_i ~ Gamma(1/p); x / ||x||_p = sign * (G_i / sum G)^(1/p)
         # stays in [-1, 1] (no overflow for small p)
@@ -410,7 +442,7 @@ class RadialFlowEvaluator:
         a = 1.0 / self.p
         log_g = np.log(rng.gamma(a + 1.0, 1.0, size=(n, d))) + np.log(rng.uniform(size=(n, d))) / a
         log_ratio = log_g - logsumexp(log_g, axis=1, keepdims=True)
-        return rng.choice([-1.0, 1.0], size=(n, d)) * np.exp(log_ratio / self.p)
+        return rng.choice([-1.0, 1.0], size=(n, d)), log_ratio / self.p
 
     @staticmethod
     def _bin_index(directions, n_bins):
@@ -610,8 +642,21 @@ class RadialFlowEvaluator:
         return v
 
     def _null_directions(self, n: int, d: int, rng: np.random.Generator) -> np.ndarray:
-        """``n`` L2 directions ``z / ||z||_2`` of an exactly Lp-radial law (uniform on the sphere for ``p = 2``)."""
-        g = rng.standard_normal((n, d)) if self.p == 2 else self._simulate_lp_directions(n, d, rng)
+        """``n`` L2 directions ``z / ||z||_2`` of an exactly Lp-radial law (uniform on the sphere for ``p = 2``).
+
+        For finite ``p != 2`` the Lp-unit coordinates are generated in log
+        space and rescaled by their row maximum before exponentiating: for
+        small ``p`` and large ``d`` they underflow (``p = 0.01``, ``d = 1000``:
+        about ``1e-300``), and their squared L2 norm would be 0. The L2
+        direction is scale invariant, so the rescaling does not change it.
+        """
+        if self.p == 2:
+            g = rng.standard_normal((n, d))
+        elif math.isinf(self.p):
+            g = self._simulate_lp_directions(n, d, rng)
+        else:
+            signs, log_abs = self._simulate_lp_log_directions(n, d, rng)
+            g = signs * np.exp(log_abs - log_abs.max(axis=1, keepdims=True))
         return g / np.linalg.norm(g, axis=1, keepdims=True)
 
     def _sobolev_test(self, which: str, method: str, n_mc: int, seed: Seed) -> tuple:
@@ -624,23 +669,23 @@ class RadialFlowEvaluator:
             )
         v = self._directions()
         n, d = v.shape
+        if which == "bingham" and d < 2:
+            raise ValueError("The Bingham test needs latent dimension D >= 2")
         if auto:
+            if d == 1:  # discrete sign law: exact binomial p-value for every p
+                return float(_rayleigh_statistic(v)), _sign_rayleigh_p_value(v)
             method = "pearson3" if self.p == 2 and n >= _AUTO_MC_BELOW_N else "mc"
         if method == "mc" and (isinstance(n_mc, bool) or not isinstance(n_mc, (int, np.integer)) or n_mc < 1):
             raise ValueError(f"n_mc must be a positive integer, got {n_mc!r}")
         if which == "rayleigh":
-            from_sums, moments = _rayleigh_from_sums, _rayleigh_null_moments(n, d)
+            statistic, moments = _rayleigh_statistic, _rayleigh_null_moments(n, d)
         else:
-            if d < 2:
-                raise ValueError("The Bingham test needs latent dimension D >= 2")
-            from_sums, moments = _bingham_from_sums, _bingham_null_moments(n, d)
-        stat = from_sums(*_sobolev_sums(v), n, d)
+            statistic, moments = _bingham_statistic, _bingham_null_moments(n, d)
+        stat = statistic(v)
         null_stats = None
         if method == "mc":
             rng = np.random.default_rng(seed)
-            null_stats = np.array(
-                [from_sums(*_sobolev_sums(self._null_directions(n, d, rng)), n, d) for _ in range(n_mc)]
-            )
+            null_stats = np.array([statistic(self._null_directions(n, d, rng)) for _ in range(n_mc)])
         return float(stat), _sobolev_p_value(stat, moments, method, null_stats)
 
     def rayleigh_test(self, method: str = "auto", n_mc: int = 999, seed: Seed = None) -> tuple:
@@ -663,7 +708,8 @@ class RadialFlowEvaluator:
 
         For ``p != 2`` the L2 directions are not uniform, but sign symmetry
         still gives ``E v = 0``; the null law is then simulated exactly
-        (``method="mc"``).
+        (``method="mc"``). The statistic and each Monte-Carlo replicate cost
+        ``O(nD)``.
 
         Args:
             method: ``"pearson3"`` (shifted gamma law with the exact null
@@ -677,8 +723,12 @@ class RadialFlowEvaluator:
                 or ``"auto"`` (``"pearson3"`` for ``p = 2`` and ``n >= 20``,
                 ``"mc"`` otherwise: for very small ``n`` the three-moment
                 approximation is liberal, e.g. about 7 % rejections at the
-                5 % level for ``n = 3``, ``D = 2``). The analytic methods
-                need ``p = 2``.
+                5 % level for ``n = 3``, ``D = 2``). For ``D = 1`` the
+                directions are signs and ``"auto"`` uses the exact two-sided
+                binomial sign-test p-value (for every ``p``); the continuous
+                approximations are not calibrated for this discrete law
+                (``"pearson3"`` rejects about 7.8 % at the 5 % level for
+                ``n = 21``). The analytic methods need ``p = 2``.
             n_mc: number of Monte-Carlo samples for ``"mc"`` (also used by
                 ``"auto"`` when it falls back to ``"mc"``).
             seed: seed or :class:`numpy.random.Generator` for ``"mc"``.
@@ -803,7 +853,7 @@ class RadialFlowEvaluator:
             raise ValueError(f"n_null must be a non-negative integer, got {n_null!r}")
         v = self._directions()
         n, d = v.shape
-        s1, s2 = _sobolev_sums(v)
+        s1, s2 = _direction_sum_sq(v), _inner_sq_sum(v)
         pairs = n * (n - 1.0)
         mean_sq = (s1 - n) / pairs
         cv2 = d * (s2 - n) / pairs - 1.0
@@ -816,7 +866,7 @@ class RadialFlowEvaluator:
             null_worst, null_shift, null_cv2 = np.empty(n_null), np.empty(n_null), np.empty(n_null)
             for b in range(n_null):
                 u = self._null_directions(n, d, rng)
-                u1, u2 = _sobolev_sums(u)
+                u1, u2 = _direction_sum_sq(u), _inner_sq_sum(u)
                 null_shift[b] = math.sqrt(d * max((u1 - n) / pairs, 0.0))
                 null_cv2[b] = d * (u2 - n) / pairs - 1.0
                 null_worst[b] = d * _top_scatter_eigenvalue(u)
@@ -893,6 +943,10 @@ class RadialFlowEvaluator:
         * Directional part: :meth:`rayleigh_test`, :meth:`bingham_test` or both
           combined by Bonferroni (``min(1, 2 min(p_R, p_B))``). The Bonferroni
           p-value is super-uniform, so the combination is then conservative.
+          For latent dimension ``D = 1`` the Bingham test is undefined
+          (``v v' = 1``), so ``"rayleigh+bingham"`` uses Rayleigh alone, without
+          Bonferroni factor, and reports ``direction="rayleigh"``; an explicit
+          ``direction="bingham"`` raises.
 
         The radial p-value is exact only if the norm law was not fitted on the
         same latents. A learnable :class:`~cjd_flows.RadialBase` (or one
@@ -913,7 +967,8 @@ class RadialFlowEvaluator:
         Returns:
             dict with ``statistic`` (Fisher), ``p_value``, ``rejected``,
             ``alpha``, ``radial_statistic``, ``radial_p_value``,
-            ``radial_method`` (``"ks"`` or ``"ks_2samp"``), ``direction``,
+            ``radial_method`` (``"ks"`` or ``"ks_2samp"``), ``direction``
+            (the directional test actually used),
             ``direction_p_value``, ``rayleigh`` and ``bingham``
             (``(statistic, p_value)`` or ``None``) and ``effect_sizes``
             (:meth:`directional_effect_sizes`).
@@ -930,6 +985,10 @@ class RadialFlowEvaluator:
             raise ValueError(f"Unknown direction {direction!r}; use 'rayleigh+bingham', 'rayleigh' or 'bingham'")
         if not (isinstance(alpha, (int, float)) and 0 < alpha < 1):
             raise ValueError(f"alpha must lie in (0, 1), got {alpha!r}")
+        if direction == "rayleigh+bingham" and self.latents.shape[1] == 1:
+            # v v' = 1 for D = 1: Bingham is undefined, and Rayleigh alone needs
+            # no Bonferroni factor
+            direction = "rayleigh"
         rng = np.random.default_rng(seed)
         rayleigh = self.rayleigh_test(method, n_mc, rng) if "rayleigh" in direction else None
         bingham = self.bingham_test(method, n_mc, rng) if "bingham" in direction else None

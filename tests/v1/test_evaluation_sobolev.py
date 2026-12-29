@@ -220,6 +220,66 @@ def test_monte_carlo_is_reproducible_and_auto_uses_it_for_p_not_2():
     assert np.allclose(np.linalg.norm(v, axis=1), 1.0)
 
 
+def test_null_directions_for_small_p_are_finite():
+    # p = 0.01, D = 1000: the Lp-unit coordinates are about 1e-300 and their
+    # squared L2 norm underflows to 0 (review of #155); the null directions
+    # must be generated in log space
+    ev = _ev(np.ones((4, 1000)), p=0.01)
+    v = ev._null_directions(30, 1000, np.random.default_rng(0))
+    assert np.isfinite(v).all() and np.allclose(np.linalg.norm(v, axis=1), 1.0)
+    # same law as the (finite) direct simulation where that does not underflow
+    ev2 = _ev(np.ones((4, 5)), p=0.3)
+    a = ev2._null_directions(20000, 5, np.random.default_rng(1))
+    b = ev2._simulate_lp_directions(20000, 5, np.random.default_rng(2))
+    b /= np.linalg.norm(b, axis=1, keepdims=True)
+    assert stats.ks_2samp(np.abs(a[:, 0]), np.abs(b[:, 0])).pvalue > 1e-3
+    # exactly null latents are not rejected with the minimal Monte-Carlo p-value
+    null = _ev(ev._null_directions(20, 1000, np.random.default_rng(3)), p=0.01)
+    for test in (null.rayleigh_test, null.bingham_test):
+        stat, p_value = test(method="mc", n_mc=99, seed=4)
+        assert np.isfinite(stat) and p_value > 0.05
+    es = null.directional_effect_sizes(n_null=5, seed=5)
+    assert all(np.isfinite(es[k]) for k in ("shift_null", "anisotropy_cv_null", "worst_direction_null"))
+
+
+@pytest.mark.parametrize("n", [21, 50, 101])
+@pytest.mark.parametrize("p", [2.0, 1.0])
+def test_auto_rayleigh_is_exact_in_one_dimension(n, p):
+    # D = 1: the directions are signs; the continuous approximations are not
+    # calibrated for this discrete law (pearson3: 7.8 % at the 5 % level for
+    # n = 21, review of #155). Exact null rejection rate by enumeration.
+    pmf = stats.binom.pmf(np.arange(n + 1), n, 0.5)
+    p_auto = np.empty(n + 1)
+    for k in range(n + 1):  # k positive latents
+        z = np.where(np.arange(n) < k, 1.0, -1.0)[:, None] * 0.7
+        p_auto[k] = _ev(z, p=p).rayleigh_test()[1]
+        assert p_auto[k] == pytest.approx(stats.binomtest(k, n, 0.5).pvalue, rel=1e-9)
+    for alpha in (0.05, 0.01):
+        assert np.sum(pmf[p_auto <= alpha]) <= alpha
+    if n == 21:  # the analytic approximation the default used before
+        z = np.where(np.arange(n) < 15, 1.0, -1.0)[:, None]  # sign imbalance 9
+        assert _ev(z).rayleigh_test(method="pearson3")[1] < 0.05 < _ev(z).rayleigh_test()[1]
+
+
+def test_rayleigh_does_not_build_second_moment_matrices(monkeypatch):
+    # Rayleigh only needs the direction sum: O(nD), also per Monte-Carlo replicate (review of #155)
+    rng = np.random.default_rng(18)
+    ev = _ev(rng.standard_normal((30, 400)))
+    ev1 = _ev(rng.laplace(size=(30, 400)), p=1.0)
+    expected = [ev.rayleigh_test(method=m, n_mc=19, seed=0) for m in ("auto", "pearson3", "chi2", "normal", "mc")]
+    expected.append(ev1.rayleigh_test(n_mc=19, seed=0))
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("second-moment matrix built for the Rayleigh test")
+
+    # the s2 helper, and the combined (s1, s2) helper the tests once used
+    for name in ("_inner_sq_sum", "_sobolev_sums"):
+        monkeypatch.setattr(evaluation, name, forbidden, raising=False)
+    got = [ev.rayleigh_test(method=m, n_mc=19, seed=0) for m in ("auto", "pearson3", "chi2", "normal", "mc")]
+    got.append(ev1.rayleigh_test(n_mc=19, seed=0))
+    assert got == expected
+
+
 # ------------------------------------------------------------------- power
 def test_rayleigh_detects_shift_and_bingham_detects_anisotropy():
     rng = np.random.default_rng(7)
@@ -370,6 +430,30 @@ def test_spherical_symmetry_components():
     assert res["p_value"] == pytest.approx(stats.chi2.sf(fisher, 4))
     both = ev.test_spherical_symmetry()
     assert both["direction_p_value"] == pytest.approx(min(1.0, 2 * min(both["rayleigh"][1], both["bingham"][1])))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_spherical_symmetry_one_dimensional(dtype):
+    # D = 1: Bingham is undefined (v v' = 1); the default drops it, without a
+    # Bonferroni factor, and reports the direction actually used
+    rng = np.random.default_rng(21)
+    z = torch.as_tensor(rng.standard_normal((101, 1)), dtype=dtype)
+    ev = _ev(z, norm_distribution=_gaussian_norm(1))
+    res = ev.test_spherical_symmetry(seed=0)
+    assert res["direction"] == "rayleigh" and res["bingham"] is None
+    assert res["rayleigh"] == ev.rayleigh_test()
+    assert res["direction_p_value"] == res["rayleigh"][1]  # no Bonferroni factor
+    fisher = -2 * (math.log(res["radial_p_value"]) + math.log(res["direction_p_value"]))
+    assert res["statistic"] == pytest.approx(fisher)
+    assert math.isfinite(res["p_value"]) and not res["rejected"]
+    assert res["effect_sizes"]["dim"] == 1
+    assert ev.test_spherical_symmetry(direction="rayleigh", seed=0)["direction_p_value"] == res["direction_p_value"]
+    # an explicit Bingham request still raises
+    with pytest.raises(ValueError, match="D >= 2"):
+        ev.test_spherical_symmetry(direction="bingham")
+    # a clear mean direction (all latents positive) is rejected through Rayleigh
+    shifted = _ev(z.abs() + 0.5, norm_distribution=_gaussian_norm(1)).test_spherical_symmetry(seed=0)
+    assert shifted["direction"] == "rayleigh" and shifted["direction_p_value"] < 1e-20 and shifted["rejected"]
 
 
 def test_spherical_symmetry_size():

@@ -17,7 +17,10 @@ uses [semantic versioning](https://semver.org/).
   `D > n`. The p-value methods are `"pearson3"` (exact null mean, variance and
   third moment; the default for `p = 2` and `n >= 20`), `"chi2"`, `"normal"`,
   and `"mc"` (exact Monte Carlo from the base's direction law, the default for
-  `p != 2` and for `n < 20`).
+  `p != 2` and for `n < 20`; for `D = 1` the default Rayleigh p-value is the
+  exact binomial sign test). Monte-Carlo null directions for small `p` are
+  generated in log space, so they stay finite where the Lp-unit coordinates
+  underflow.
   `directional_effect_sizes` gives an unbiased squared mean direction and
   squared coefficient of variation of the directional variances with their
   exact null standard deviations, the derived `shift` and `anisotropy_cv`
@@ -26,7 +29,8 @@ uses [semantic versioning](https://semver.org/).
   `test_spherical_symmetry` combines a radial KS test of the latent norms with
   the directional tests (Bonferroni) by Fisher's method (`chi2(4)`, Ebner,
   García-Portugués and Verdebout, arXiv:2501.10898) and reports the effect
-  sizes. Learnable norm laws must be tested on held-out latents.
+  sizes; for `D = 1` the default directional part is Rayleigh alone (Bingham
+  is undefined there). Learnable norm laws must be tested on held-out latents.
   `_simulate_lp_directions` accepts an optional `numpy` generator.
 - **Circulant-diagonal channel mixing** (`CirculantDiagonalLinear` in
   `cjd_flows.bijections.linear`, CDFlow, Feng and Liao, NeurIPS 2025,
