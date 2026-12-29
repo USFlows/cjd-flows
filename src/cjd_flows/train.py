@@ -27,7 +27,7 @@ import torch
 from torch import Tensor, nn
 from torch.utils.data import DataLoader, Dataset, TensorDataset
 
-from cjd_flows.core import OBJECTIVE_MLE, check_likelihood_fitted
+from cjd_flows.core import OBJECTIVE_MLE, _suppress_likelihood_warning, check_likelihood_fitted
 
 logger = logging.getLogger("cjd_flows.train")
 
@@ -59,10 +59,12 @@ def _data_init(
         ctx = None  # e.g. soft training appends a noise column later; use the default context
     if loss_fn is not None:
         loss_fn(flow, x, ctx)
-    elif ctx is not None:
-        flow.log_prob(x, ctx)
     else:
-        flow.log_prob(x)
+        with _suppress_likelihood_warning():  # the forward of the likelihood being fitted
+            if ctx is not None:
+                flow.log_prob(x, ctx)
+            else:
+                flow.log_prob(x)
     flow.train(was_training)
 
 
@@ -252,6 +254,9 @@ class TrainResult:
         best_state: ``state_dict`` (on CPU) of the best weights (EMA weights if
             EMA is enabled), or ``None`` without validation data.
         steps: number of optimizer steps taken.
+        restored_steps: number of successful optimizer steps contained in the
+            weights the flow holds after training (``steps``, or fewer with
+            ``restore="best"``); ``0`` means no update reached the flow.
         epochs: number of (partial) epochs run.
         wall_time: seconds.
         skipped_steps: steps skipped because of non-finite loss/gradients.
@@ -267,6 +272,7 @@ class TrainResult:
     best_epoch: Optional[int] = None
     best_state: Optional[Dict[str, Tensor]] = None
     steps: int = 0
+    restored_steps: int = 0
     epochs: int = 0
     wall_time: float = 0.0
     skipped_steps: int = 0
@@ -681,7 +687,15 @@ def fit(
             "custom"``). ``flow.objective`` is not changed; set it if the
             objective does not fit the likelihood. ``None`` (default):
             maximum likelihood; this also resets a flow's ``objective`` to
-            ``"mle"`` if it was set to something else.
+            ``"mle"`` if it was set to something else, once training ends
+            and only if the restored weights contain at least one
+            successful update (not with ``max_steps=0``, if every step was
+            rejected by the non-finite guard, or if ``restore="best"``
+            picked a state from before the first update). Its forward
+            passes (data init, training, validation) fit the likelihood
+            and emit no :class:`~cjd_flows.core.LikelihoodNotFittedWarning`
+            (and do not use up the flow's single warning); ``callback``
+            code is not covered by this.
 
     Returns:
         A :class:`TrainResult`.
@@ -729,9 +743,10 @@ def fit(
         total_steps = min(total_steps, max_steps)
     n_train = _num_samples(train_data, batches)
 
-    if loss_fn is None and getattr(flow, "objective", OBJECTIVE_MLE) != OBJECTIVE_MLE:
-        # maximum-likelihood training of the whole flow fits its likelihood again
-        flow.objective = OBJECTIVE_MLE
+    # Maximum-likelihood training of the whole flow fits its likelihood again, but only
+    # once an update has succeeded: the flow is relabelled "mle" at the end, if the
+    # restored weights include at least one successful optimizer step.
+    relabel_mle = loss_fn is None and getattr(flow, "objective", OBJECTIVE_MLE) != OBJECTIVE_MLE
     _data_init(flow, batches, device, dtype, batch_context, loss_fn)
     opt = _make_optimizer(flow, optimizer, lr, weight_decay, betas, scale_lr_mult)
     warmup = warmup_steps if warmup_steps is not None else int(round(warmup_frac * total_steps))
@@ -753,6 +768,7 @@ def fit(
 
     res = TrainResult(objective="mle" if loss_fn is None else "custom")
     best = math.inf
+    best_steps = 0  # successful steps contained in res.best_state
     bad_epochs = 0
     consecutive_bad = 0
     step = 0
@@ -783,7 +799,9 @@ def fit(
                     loss = loss.float().reshape(())
                     nll = loss  # the recorded value
                 else:
-                    lp = model(x, ctx) if ctx is not None else model(x)
+                    # maximum likelihood fits the likelihood: no LikelihoodNotFittedWarning for its forward
+                    with _suppress_likelihood_warning():
+                        lp = model(x, ctx) if ctx is not None else model(x)
                     nll = -lp.float().mean()
                     loss = nll
                     if use_prior:
@@ -852,14 +870,18 @@ def fit(
                 if loss_fn is not None:
                     val_loss = _evaluate_loss_fn(flow, loss_fn, val_data, val_bs, device, batch_context, amp, val_pad)
                 else:
-                    val_loss = evaluate_nll(
-                        flow, val_data, val_bs, device, batch_context=batch_context, amp=amp, pad_context=val_pad
-                    )
+                    # validation of the likelihood being fitted (relabelled at the end)
+                    with _suppress_likelihood_warning():
+                        val_loss = evaluate_nll(
+                            flow, val_data, val_bs, device, batch_context=batch_context, amp=amp,
+                            pad_context=val_pad, allow_unfitted_likelihood=True,
+                        )
                 if val_loss < best:
                     best = val_loss
                     res.best_val_loss = val_loss
                     res.best_epoch = epoch
                     res.best_state = _cpu_state(flow)
+                    best_steps = step
                     bad_epochs = 0
                 else:
                     bad_epochs += 1
@@ -891,6 +913,9 @@ def fit(
     elif target == "ema":
         ema.copy_to()  # type: ignore[union-attr]
     res.restored = target
+    res.restored_steps = best_steps if target == "best" else step
+    if relabel_mle and res.restored_steps > 0:
+        flow.objective = OBJECTIVE_MLE
     flow.eval()
     res.wall_time = time.time() - t0
     return res

@@ -83,7 +83,12 @@ instance, and absolute-likelihood reports (`train.evaluate_nll`,
 `ValueError` unless the caller passes `allow_unfitted_likelihood=True` or the
 base was refitted. `scores.anomaly_scores` computes only `latent_norm` by
 default for such a flow and refuses the base-dependent `nll`, `typicality`
-and `hdr` scores under the same conditions. New reports of absolute
+and `hdr` scores under the same conditions. A flow trained with explicit
+`p`/`center` is scored in that geometry with
+`anomaly_scores(..., p=p, center=center)` (and
+`ConformalRegion(..., p=p, center=center)`). Maximum-likelihood `fit`
+relabels a flow `"mle"` only if the restored weights contain at least one
+successful update. New reports of absolute
 likelihoods call `core.check_likelihood_fitted`; code that evaluates
 `base.log_prob` directly instead of `Flow.log_prob` calls
 `Flow._warn_if_likelihood_not_fitted`.

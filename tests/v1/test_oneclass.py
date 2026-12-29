@@ -22,7 +22,7 @@ from cjd_flows import (
 )
 from cjd_flows.bijections.linear import GlobalScale, OrthogonalLinear
 from cjd_flows.conformal import ConformalRegion, empirical_coverage, latent_norm_score
-from cjd_flows.core import BaseDistribution, Chain, check_likelihood_fitted, likelihood_is_fitted
+from cjd_flows.core import BaseDistribution, Chain, check_likelihood_fitted, likelihood_is_fitted  # noqa: F401
 from cjd_flows.io import load_metadata
 from cjd_flows.oneclass import (
     bernstein_quantile,
@@ -310,9 +310,104 @@ def test_mle_fit_relabels_flow():
     flow = _tiny()
     flow.objective = "minimal_volume"
     with warnings.catch_warnings():
-        warnings.simplefilter("ignore", LikelihoodNotFittedWarning)
+        warnings.simplefilter("error", LikelihoodNotFittedWarning)  # internal review 3: MLE fit does not warn
         fit(flow, torch.randn(64, 2), torch.randn(32, 2), epochs=1, batch_size=32)
     assert flow.objective == "mle"
+
+
+def _likelihood_hits(rec):
+    return [w for w in rec if issubclass(w.category, LikelihoodNotFittedWarning)]
+
+
+def test_mle_fit_does_not_warn_or_use_up_the_warning():
+    """Internal review 3: the forwards of MLE fit (data init, training, validation) emit nothing."""
+    x = torch.randn(64, 2)
+    flow = _tiny()  # data-dependent init pending: the data-init forward runs too
+    assert any(not bool(m.initialized) for m in flow.modules() if hasattr(m, "initialized"))
+    flow.objective = "minimal_volume"
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        res = fit(flow, x, x[:32], epochs=2, batch_size=32, max_steps=0)  # no update: stays unfitted
+        assert res.steps == 0 and flow.objective == "minimal_volume"
+        assert not _likelihood_hits(rec)
+        flow.log_prob(x)  # the single warning was not consumed by fit
+        assert len(_likelihood_hits(rec)) == 1
+        # a user callback is not covered by the suppression
+        g = _tiny()
+        g.objective = "minimal_volume"
+        fit(g, x, epochs=1, batch_size=32, callback=lambda info: bool(info["flow"].log_prob(x[:4]) is None))
+        assert len(_likelihood_hits(rec)) == 2 and g.objective == "mle"
+    # the suppression context is left also when fit raises
+    from cjd_flows.core import _LIKELIHOOD_WARNING_SUPPRESSED
+
+    bad = _tiny()
+    bad.objective = "minimal_volume"
+    with pytest.raises(RuntimeError):
+        fit(bad, torch.randn(64, 3), epochs=1, batch_size=32)  # wrong data dimension: the forward raises
+    assert _LIKELIHOOD_WARNING_SUPPRESSED.get() is False
+
+
+def test_warning_rearmed_when_objective_is_set_again(tmp_path):
+    """Internal review 1: the once-per-instance state does not go stale."""
+    x = torch.randn(64, 2)
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        flow = _tiny()
+        flow.objective = "minimal_volume"
+        flow.log_prob(x)
+        flow.log_prob(x)
+        assert len(_likelihood_hits(rec)) == 1
+        fit(flow, x, epochs=1, batch_size=32)  # MLE: relabelled "mle"
+        assert flow.objective == "mle"
+        fit_minimal_volume(flow, x, epochs=1, batch_size=32, alpha=0.1)
+        assert flow.objective == "minimal_volume"
+        flow.log_prob(x)
+        assert len(_likelihood_hits(rec)) == 2  # warns again for the new unfitted phase
+        flow.log_prob(x)
+        assert len(_likelihood_hits(rec)) == 2
+        # a deepcopy of a flow that has warned is a new instance and warns once itself
+        twin = copy.deepcopy(flow)
+        twin.log_prob(x)
+        twin.log_prob(x)
+        assert len(_likelihood_hits(rec)) == 3
+        flow.log_prob(x)  # the original stays silent
+        assert len(_likelihood_hits(rec)) == 3
+        # io.load of an unfitted file into a model that has already warned
+        other = _small_flow()
+        other.objective = "minimal_volume"
+        path = save(other, tmp_path / "f.pt")
+        m = _small_flow()
+        m.objective = "minimal_volume"
+        m.log_prob(x.double())
+        assert len(_likelihood_hits(rec)) == 4
+        load(path, model=m).log_prob(x.double())
+        assert len(_likelihood_hits(rec)) == 5
+    # the property behaves as an attribute: hasattr, default, and modules pickled with a plain attribute
+    fresh = _tiny()
+    assert hasattr(fresh, "objective") and fresh.objective == "mle" and "_objective" not in fresh.__dict__
+    fresh.__dict__["objective"] = "minimal_volume"  # as in a module pickled before it was a property
+    assert fresh.objective == "minimal_volume" and not likelihood_is_fitted(fresh)
+    fresh.objective = "mle"
+    assert fresh.objective == "mle" and likelihood_is_fitted(fresh)
+
+
+def test_mle_fit_without_successful_update_keeps_objective():
+    """Review finding 1: no relabelling to "mle" before a likelihood update has succeeded."""
+    x = torch.randn(64, 2)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", LikelihoodNotFittedWarning)
+        flow = _tiny()
+        flow.objective = "minimal_volume"
+        res = fit(flow, x, x[:32], epochs=2, batch_size=32, max_steps=0)
+        assert res.steps == 0 and flow.objective == "minimal_volume"
+        with pytest.raises(ValueError, match="allow_unfitted_likelihood"):
+            evaluate_nll(flow, x)
+        # every step rejected by the non-finite guard
+        flow = _tiny()
+        flow.objective = "minimal_volume"
+        with pytest.warns(UserWarning, match="non-finite"):
+            res = fit(flow, torch.full((64, 2), math.nan), epochs=2, batch_size=16, max_nonfinite=3)
+        assert res.aborted and res.steps == 0 and flow.objective == "minimal_volume"
 
 
 # ------------------------------------------------------ fit_minimal_volume
@@ -342,6 +437,45 @@ def test_pipeline_conformal_coverage(trained):
     assert math.isfinite(float(region.log_volume()))
 
 
+def _scale_grad(flow, x, center=None):
+    flow.zero_grad()
+    minimal_volume_loss(flow, x, alpha=0.1, center=center).backward()
+    return [float(m.log_scale.grad) for m in flow.modules() if isinstance(m, GlobalScale)]
+
+
+def test_global_scale_frozen_only_where_loss_is_invariant():
+    """Review finding 2: freeze a GlobalScale only at the end of the chain and with zero centre."""
+    x = torch.randn(256, 2, generator=torch.Generator().manual_seed(1)) * 2 + 1
+    # USFlow: [..., Shift, GlobalScale]; zero centre -> its gradient is only rounding (frozen, see the
+    # trained fixture test)
+    assert abs(_scale_grad(_tiny().double(), x.double())[0]) < 1e-10
+    # nonzero centre: a genuine direction (non-zero gradient), not frozen, and trained
+    for set_loc in (True, False):
+        flow = _tiny()
+        c = torch.tensor([1.5, -0.5])
+        if set_loc:
+            flow.base.loc.data.copy_(c)
+        kw = {} if set_loc else {"center": c}
+        assert abs(_scale_grad(copy.deepcopy(flow), x, kw.get("center"))[0]) > 1e-4
+        s0 = [m for m in flow.modules() if isinstance(m, GlobalScale)][0].log_scale.detach().clone()
+        fit_minimal_volume(flow, x, epochs=3, batch_size=128, alpha=0.1, lr=1e-2, **kw)
+        assert not torch.equal([m for m in flow.modules() if isinstance(m, GlobalScale)][0].log_scale.detach(), s0)
+    # a GlobalScale followed by a nonlinear coupling: not invariant, not frozen, trained
+    inner = _tiny()
+    flow = Flow(Chain(GlobalScale((2,), init=0.7), *list(inner.bijection)[:-1]), RadialBase((2,)))
+    first = flow.bijection[0]
+    s0 = first.log_scale.detach().clone()
+    fit_minimal_volume(flow, x, epochs=3, batch_size=128, alpha=0.1, lr=1e-2)
+    assert not torch.equal(first.log_scale.detach(), s0)
+    # the selection rule itself
+    from cjd_flows.oneclass import _invariant_global_scales
+
+    usflow = _tiny()
+    assert _invariant_global_scales(usflow, torch.zeros(2)) == [m for m in usflow.modules() if isinstance(m, GlobalScale)]
+    assert _invariant_global_scales(usflow, torch.tensor([0.0, 1.0])) == []
+    assert _invariant_global_scales(flow, torch.zeros(2)) == []
+
+
 def test_fit_minimal_volume_argument_checks():
     x = torch.randn(64, 2)
     with pytest.raises(ValueError):
@@ -352,6 +486,112 @@ def test_fit_minimal_volume_argument_checks():
         fit_minimal_volume(Flow(OrthogonalLinear((2,)), _NoPBase(2)), x)
     with pytest.warns(UserWarning, match="batch_size"):
         fit_minimal_volume(_tiny(), x, batch_size=10, alpha=0.05, epochs=1)
+
+
+def test_fit_minimal_volume_failure_before_first_step_keeps_objective():
+    """Internal review 2: a fit that raises before any training step does not relabel the flow."""
+    x = torch.randn(64, 2)
+    failing = [
+        (TypeError, dict(epochs=1, batch_size=32, epoch=3)),  # unknown keyword
+        (ValueError, dict(epochs=1, batch_size=128, drop_last=True)),  # no complete batch
+        (ValueError, dict(epochs=1, batch_size=32, prior_weight=1.0)),
+        (ValueError, dict(epochs=1, batch_size=32, restore="ema")),
+    ]
+    for exc, kw in failing:
+        flow = _tiny()
+        sd = copy.deepcopy(flow.state_dict())
+        with pytest.raises(exc):
+            fit_minimal_volume(flow, x, alpha=0.1, **kw)
+        assert flow.objective == "mle" and "_objective" not in flow.__dict__
+        for k, v in flow.state_dict().items():
+            assert torch.equal(v, sd[k])
+        assert all(q.requires_grad for q in flow.parameters())
+        assert math.isfinite(evaluate_nll(flow, x))  # the intact MLE likelihood is still accepted
+    # a previous non-default label and its warning state are restored exactly
+    flow = _tiny()
+    flow.objective = "minimal_volume+refit_base"
+    with pytest.raises(TypeError):
+        fit_minimal_volume(flow, x, epochs=1, batch_size=32, epoch=3)
+    assert flow.objective == "minimal_volume+refit_base"
+    flow = _small_flow()
+    flow.objective = "minimal_volume"
+    with pytest.warns(LikelihoodNotFittedWarning):
+        flow.log_prob(x.double())
+    with pytest.raises(TypeError):
+        fit_minimal_volume(flow, x.double(), epochs=1, batch_size=32, epoch=3)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", LikelihoodNotFittedWarning)
+        flow.log_prob(x.double())  # already warned before: still silent
+    # an exception after training started keeps the label (the weights have changed)
+    flow = _tiny()
+
+    def stop(info):
+        raise RuntimeError("interrupted")
+
+    with pytest.raises(RuntimeError, match="interrupted"):
+        fit_minimal_volume(flow, x, epochs=2, batch_size=32, alpha=0.1, callback=stop)
+    assert flow.objective == "minimal_volume"
+    assert all(q.requires_grad for q in flow.parameters())
+
+
+def _initialised_tiny(x):
+    flow = _tiny()
+    fit(flow, x, epochs=1, batch_size=32)  # runs the data-dependent init; stays "mle"
+    assert flow.objective == "mle"
+    return flow
+
+
+def test_fit_minimal_volume_without_successful_step_keeps_objective():
+    """Re-review 1: the label follows successful optimizer steps, not training forwards."""
+    x = torch.randn(64, 2)
+
+    def check_unchanged(flow, sd):
+        assert flow.objective == "mle" and "_objective" not in flow.__dict__
+        for k, v in flow.state_dict().items():
+            assert torch.equal(v, sd[k])
+        assert all(q.requires_grad for q in flow.parameters())
+        assert math.isfinite(evaluate_nll(flow, x))
+
+    # max_steps=0: returns without a step
+    flow = _initialised_tiny(x)
+    sd = copy.deepcopy(flow.state_dict())
+    res = fit_minimal_volume(flow, x, epochs=1, batch_size=32, alpha=0.1, max_steps=0)
+    assert res.steps == 0 and res.restored_steps == 0 and res.objective == "minimal_volume"
+    check_unchanged(flow, sd)
+    # every step non-finite: aborted without an update
+    flow = _initialised_tiny(x)
+    sd = copy.deepcopy(flow.state_dict())
+    with pytest.warns(UserWarning, match="aborting"):
+        res = fit_minimal_volume(flow, torch.full((64, 2), float("nan")), epochs=1, batch_size=32, alpha=0.1,
+                                 max_nonfinite=2)
+    assert res.aborted and res.steps == 0
+    check_unchanged(flow, sd)
+    # the first training forward raises on an initialised flow (no pending data init)
+    flow = _initialised_tiny(x)
+    sd = copy.deepcopy(flow.state_dict())
+    with pytest.raises(RuntimeError):
+        fit_minimal_volume(flow, torch.randn(64, 3), epochs=1, batch_size=32, alpha=0.1)
+    check_unchanged(flow, sd)
+    # one successful step does relabel, and restored_steps counts it
+    flow = _initialised_tiny(x)
+    res = fit_minimal_volume(flow, x, epochs=1, batch_size=32, alpha=0.1, max_steps=1)
+    assert res.steps == 1 and res.restored_steps == 1 and flow.objective == "minimal_volume"
+
+
+def test_fit_minimal_volume_setup_error_after_data_init_restores_label():
+    """Re-review 2: an error after data init restores the label; only the data init changed the weights."""
+    x = torch.randn(64, 2)
+    flow = _tiny()
+    with pytest.raises(ValueError):
+        fit_minimal_volume(flow, x, epochs=1, batch_size=32, alpha=0.1, lr=-1.0, seed=0)  # torch.optim: lr < 0
+    assert flow.objective == "mle" and "_objective" not in flow.__dict__
+    assert all(q.requires_grad for q in flow.parameters())
+    # the weights equal those after the (objective-independent) data init alone, as documented
+    ref = _tiny()
+    fit(ref, x, epochs=1, batch_size=32, max_steps=0, seed=0)
+    assert not torch.equal(flow.state_dict()["bijection.bijections.5.shift"], _tiny().state_dict()["bijection.bijections.5.shift"])
+    for k, v in flow.state_dict().items():
+        assert torch.allclose(v, ref.state_dict()[k])
 
 
 def _record_batch_sizes(monkeypatch):
@@ -561,6 +801,54 @@ def test_refit_base_context_and_float32():
     assert results[0] == pytest.approx(results[1], rel=1e-6) and results[0] == pytest.approx(results[2], rel=1e-5)
     with pytest.raises(ValueError, match="context"):
         refit_base(copy.deepcopy(flow), x, c.expand(7, 3))
+
+
+def test_refit_base_converts_inputs_to_flow_dtype():
+    """Review finding 3: inputs and context are converted per batch before ``transform``."""
+    flow = _small_flow(context_dim=3)  # float64
+    flow.objective = "minimal_volume"
+    x, c = torch.randn(100, 2), torch.randn(100, 3)  # float32
+    a, b = copy.deepcopy(flow), copy.deepcopy(flow)
+    torch.manual_seed(0)
+    ra = refit_base(a, x, c, steps=10, batch_size=32)
+    torch.manual_seed(0)
+    rb = refit_base(b, x.double(), c.double(), steps=10, batch_size=32)
+    assert ra.nll_after == pytest.approx(rb.nll_after, rel=1e-6)
+    assert ra.nll_before == pytest.approx(rb.nll_before, rel=1e-6)
+
+
+def test_anomaly_scores_use_training_geometry():
+    """Review finding 4: ``latent_norm`` can be computed in the p / centre used for training."""
+    from cjd_flows.scores import anomaly_scores, one_class_protocol
+
+    flow = Flow(OrthogonalLinear((2,), init_std=0.0).double(), RadialBase((2,)).double())  # identity, p = 2
+    flow.objective = "minimal_volume"
+    x = torch.tensor([[3.0, 0.0], [2.0, 2.0]], dtype=torch.float64)
+    l2 = anomaly_scores(flow, x)["latent_norm"]
+    assert l2[0] > l2[1]  # 3 > sqrt(8)
+    l1 = anomaly_scores(flow, x, p=1)["latent_norm"]
+    torch.testing.assert_close(l1, torch.tensor([3.0, 4.0], dtype=torch.float64))  # opposite ranking
+    c = torch.tensor([1.0, 0.0])
+    torch.testing.assert_close(anomaly_scores(flow, x, p=1, center=c)["latent_norm"],
+                               torch.tensor([2.0, 3.0], dtype=torch.float64))
+    torch.testing.assert_close(anomaly_scores(flow, x, center=c)["latent_norm"],
+                               latent_norm_score(flow, x, center=c))
+    # one_class_protocol scores with the p / centre passed to fit_minimal_volume
+    seen = {}
+
+    def train_fn(f, data, **kw):
+        seen.update(kw)
+        f.objective = "minimal_volume"
+
+    x_in = torch.tensor([[3.0, 0.0]] * 4, dtype=torch.float64)
+    x_out = torch.tensor([[2.0, 2.0]] * 4, dtype=torch.float64)
+    make = lambda _: Flow(OrthogonalLinear((2,), init_std=0.0).double(), RadialBase((2,)).double())  # noqa: E731
+    res = one_class_protocol([0], make, lambda _: (x_in, x_in, x_out), {"p": 1}, kinds=("latent_norm",),
+                             train_fn=train_fn)
+    assert seen == {"p": 1} and res[0]["latent_norm"]["auroc"] == 1.0
+    res = one_class_protocol([0], make, lambda _: (x_in, x_in, x_out), {}, kinds=("latent_norm",),
+                             train_fn=train_fn)
+    assert res[0]["latent_norm"]["auroc"] == 0.0  # L2 ranks them the other way
 
 
 def test_refit_base_errors_and_mle_label():

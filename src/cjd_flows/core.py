@@ -30,9 +30,11 @@ Conventions
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import math
 import warnings
-from typing import Iterable, Optional, Sequence, Tuple, Union
+from typing import Iterable, Iterator, Optional, Sequence, Tuple, Union
 
 import torch
 from torch import Tensor, nn
@@ -54,6 +56,26 @@ class LikelihoodNotFittedWarning(UserWarning):
     with an objective other than maximum likelihood, e.g. the minimal-volume
     objective of :func:`cjd_flows.oneclass.fit_minimal_volume`.
     """
+
+
+_LIKELIHOOD_WARNING_SUPPRESSED: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "cjd_flows_likelihood_warning_suppressed", default=False
+)
+
+
+@contextlib.contextmanager
+def _suppress_likelihood_warning() -> Iterator[None]:
+    """Within this context, :class:`LikelihoodNotFittedWarning` is neither emitted nor counted.
+
+    Used by maximum-likelihood :func:`cjd_flows.train.fit`, which is the
+    procedure that fits the likelihood: its forward passes are no likelihood
+    *use*, and they must not consume the instance's single warning.
+    """
+    token = _LIKELIHOOD_WARNING_SUPPRESSED.set(True)
+    try:
+        yield
+    finally:
+        _LIKELIHOOD_WARNING_SUPPRESSED.reset(token)
 
 
 def likelihood_is_fitted(flow: nn.Module) -> bool:
@@ -339,14 +361,26 @@ class Flow(nn.Module):
             :func:`cjd_flows.oneclass.refit_base`). For an objective other
             than maximum likelihood without a base refit, :meth:`log_prob`
             emits a :class:`LikelihoodNotFittedWarning` once per instance and
-            absolute-likelihood reports such as
-            :func:`cjd_flows.train.evaluate_nll` refuse to run.
+            assignment of ``objective`` (every assignment, e.g. by
+            :func:`~cjd_flows.oneclass.fit_minimal_volume` or
+            :func:`~cjd_flows.io.load`, re-arms the warning; a
+            ``copy.deepcopy`` warns once itself), and absolute-likelihood
+            reports such as :func:`cjd_flows.train.evaluate_nll` refuse to run.
             :func:`cjd_flows.io.save` / :func:`~cjd_flows.io.load` persist it;
             a plain ``state_dict`` does not.
     """
 
-    objective: str = OBJECTIVE_MLE
-    _likelihood_warned: bool = False
+    @property
+    def objective(self) -> str:
+        d = self.__dict__
+        # "objective" in the instance dict: a module pickled before this was a property
+        return d.get("_objective", d.get("objective", OBJECTIVE_MLE))
+
+    @objective.setter
+    def objective(self, value: str) -> None:
+        self.__dict__["_objective"] = value
+        # a new label (also the same one again, e.g. io.load of other weights) re-arms the warning
+        self.__dict__["_likelihood_warned_for"] = None
 
     def __init__(
         self,
@@ -423,9 +457,18 @@ class Flow(nn.Module):
         return self.bijection.inverse(z, self._context(context, z.shape[0], z))
 
     def _warn_if_likelihood_not_fitted(self, stacklevel: int = 2) -> None:
-        """Emits :class:`LikelihoodNotFittedWarning` once per instance if the likelihood was not fitted."""
-        if not self._likelihood_warned and not likelihood_is_fitted(self):
-            self._likelihood_warned = True
+        """Emits :class:`LikelihoodNotFittedWarning` once per instance and objective if the likelihood was not fitted.
+
+        The emitted state is keyed by ``id(self)`` and the objective, so a
+        ``copy.deepcopy`` (which copies the instance dict) warns once itself,
+        and the :attr:`objective` setter re-arms it. Nothing is emitted or
+        recorded inside :func:`_suppress_likelihood_warning`.
+        """
+        if _LIKELIHOOD_WARNING_SUPPRESSED.get() or likelihood_is_fitted(self):
+            return
+        key = (id(self), self.objective)
+        if self.__dict__.get("_likelihood_warned_for") != key:
+            self.__dict__["_likelihood_warned_for"] = key
             warnings.warn(
                 f"this flow was trained with objective {self.objective!r}, not by maximum likelihood. "
                 "Its density is still valid and normalised, and the ranking of points by latent norm is "

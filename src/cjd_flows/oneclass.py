@@ -72,11 +72,12 @@ from typing import Any, Iterator, List, Optional, Union
 
 import torch
 from torch import Tensor, nn
+from torch.optim.optimizer import register_optimizer_step_post_hook
 from torch.utils.data import DataLoader
 
 from cjd_flows.bijections.linear import GlobalScale
 from cjd_flows.conformal import _base_center, _base_p
-from cjd_flows.core import OBJECTIVE_MINIMAL_VOLUME, OBJECTIVE_MLE, REFIT_BASE_SUFFIX
+from cjd_flows.core import OBJECTIVE_MINIMAL_VOLUME, OBJECTIVE_MLE, REFIT_BASE_SUFFIX, Chain
 from cjd_flows.radial.base import RadialBase
 from cjd_flows.radial.geometry import log_unit_ball_volume, lp_norm
 from cjd_flows.train import DataLike, TrainResult, fit
@@ -224,10 +225,12 @@ def minimal_volume_loss(
     :func:`bernstein_quantile` of ``||f(x) - c||_p`` over the batch
     (Maziarka et al., TPAMI 2022, Section III-C: ``cost = log vol(B(0,1)) +
     log w + D log R_alpha``). Divided by ``D`` like ``fit(normalize_loss=True)``
-    so that gradient clipping does not depend on the dimension. The loss is
-    invariant to a global latent scale (``D log s`` cancels), so a
+    so that gradient clipping does not depend on the dimension. With centre
+    ``c = 0`` the loss is invariant to a scale of the final latent,
+    ``z -> s z`` (``D log s`` cancels), so a final
     :class:`~cjd_flows.bijections.GlobalScale` receives no gradient beyond
-    rounding, and the base distribution does not enter at all.
+    rounding; with ``c != 0``, or for a scale followed by further layers,
+    there is no such invariance. The base distribution does not enter at all.
 
     With a context, ``f`` is the context-conditional map; because
     ``log|det J_f|`` does not depend on the context, every conditional region
@@ -286,6 +289,40 @@ def _train_batch_sizes(data: Any, batch_size: int, drop_last: bool) -> List[int]
     return sizes
 
 
+def _flat_bijections(b: Any) -> List[Any]:
+    """The bijections of nested :class:`~cjd_flows.core.Chain` s in forward order."""
+    if isinstance(b, Chain):
+        return [leaf for child in b.bijections for leaf in _flat_bijections(child)]
+    return [b]
+
+
+def _invariant_global_scales(flow: Any, center: Tensor) -> List[GlobalScale]:
+    """``GlobalScale`` layers to which :func:`minimal_volume_loss` is exactly invariant.
+
+    Scaling the latent by ``s`` leaves the loss unchanged only if the scale
+    acts on the final latent, ``z = s * g(x)``, and the centre is zero:
+    then ``||s g(x)||_p = s ||g(x)||_p`` and ``D log s`` cancels against the
+    log-determinant. A scale followed by other (nonlinear or affine) layers,
+    or a nonzero centre (``||s g(x) - c||`` is not proportional to ``s``),
+    breaks the invariance, so those scales are genuine optimisation
+    directions. Returns the trailing run of ``GlobalScale`` layers of the
+    chain if the centre is zero, else nothing.
+    """
+    if bool((center != 0).any()):
+        return []
+    out: List[GlobalScale] = []
+    for b in reversed(_flat_bijections(getattr(flow, "bijection", None))):
+        if not isinstance(b, GlobalScale):
+            break
+        out.append(b)
+    return out
+
+
+#: Instance attributes holding a flow's objective label and its warning state
+#: (``Flow`` stores ``_objective``; other modules a plain ``objective``).
+_OBJECTIVE_STATE = ("_objective", "objective", "_likelihood_warned_for")
+
+
 def fit_minimal_volume(
     flow: Any,
     train_data: DataLike,
@@ -310,16 +347,34 @@ def fit_minimal_volume(
 
     Sets ``flow.objective = "minimal_volume"`` (before training starts, so an
     interrupted run is labelled too): the likelihood of the result is valid
-    but not fitted, see the module docstring and :func:`refit_base`.
+    but not fitted, see the module docstring and :func:`refit_base`. If no
+    optimizer step reaches the weights -- ``fit`` raises before the first
+    successful step (e.g. an unknown keyword argument, ``drop_last`` leaving
+    no complete batch, data of the wrong dimension), or returns with
+    ``TrainResult.restored_steps == 0`` (``max_steps=0``, every step
+    rejected as non-finite, a best validation state before the first step)
+    -- the previous objective is restored. In that case no update by the
+    minimal-volume loss was applied, but a pending data-dependent
+    initialisation (ActNorm/``Shift`` layers of a flow that was never
+    trained) may have run; it does not depend on the objective.
 
-    The parameters of :class:`~cjd_flows.bijections.GlobalScale` layers are
-    frozen during training if ``freeze_global_scale`` (default): the loss is
-    invariant to the global scale, so their gradient is rounding noise, which
-    Adam would turn into a random walk of the latent scale. The base
-    distribution does not enter the loss and is not changed.
+    If ``freeze_global_scale`` (default), the parameters of the
+    :class:`~cjd_flows.bijections.GlobalScale` layers to which the loss is
+    exactly invariant are frozen during training: those at the end of the
+    chain (acting on the final latent, as in :class:`~cjd_flows.USFlow`),
+    and only if the centre is zero. Their gradient is rounding noise, which
+    Adam would turn into a random walk of the latent scale. Scales followed
+    by other layers, and all scales if the centre is nonzero
+    (``||s z - c||`` is not proportional to ``s``), are trained normally.
+    The base distribution does not enter the loss and is not changed.
 
     Follow with :class:`~cjd_flows.conformal.ConformalRegion` on held-out data
-    for a region with a coverage guarantee and exact volume.
+    for a region with a coverage guarantee and exact volume. If ``p`` or
+    ``center`` is passed, score with the same geometry:
+    ``ConformalRegion(flow, alpha, p=p, center=center)`` and
+    ``scores.anomaly_scores(flow, x, kinds=("latent_norm",), p=p,
+    center=center)`` (:func:`~cjd_flows.scores.one_class_protocol` takes
+    them from ``fit_kwargs``).
 
     Args:
         flow: a :class:`~cjd_flows.core.Flow` with a radial base, or any base
@@ -337,7 +392,8 @@ def fit_minimal_volume(
             A warning is emitted if some training batch has
             ``n * alpha < 1``.
         lr: learning rate.
-        freeze_global_scale: freeze ``GlobalScale`` parameters during training.
+        freeze_global_scale: freeze the ``GlobalScale`` parameters to which
+            the loss is invariant (see above) during training.
         **fit_kwargs: passed to :func:`~cjd_flows.train.fit` (not
             ``loss_fn``).
 
@@ -349,7 +405,7 @@ def fit_minimal_volume(
     if "loss_fn" in fit_kwargs:
         raise TypeError("fit_minimal_volume sets loss_fn itself")
     p = _base_p(flow, p)
-    _base_center(flow, center, flow._ref())  # fails early for bases without a canonical centre
+    c0 = _base_center(flow, center, flow._ref())  # fails early for bases without a canonical centre
     if "drop_last" not in fit_kwargs and not isinstance(train_data, DataLoader):
         n_train = _num_points(train_data)
         fit_kwargs["drop_last"] = n_train is not None and n_train >= batch_size
@@ -365,15 +421,40 @@ def fit_minimal_volume(
     loss = functools.partial(minimal_volume_loss, alpha=alpha, p=p, center=center)
     frozen = []
     if freeze_global_scale:
-        frozen = [q for m in flow.modules() if isinstance(m, GlobalScale) for q in m.parameters() if q.requires_grad]
+        frozen = [q for m in _invariant_global_scales(flow, c0) for q in m.parameters() if q.requires_grad]
+    # Successful optimizer steps on this flow's parameters (a skipped non-finite step, or one
+    # skipped by a GradScaler, does not call ``step`` and is not counted).
+    own = {id(q) for q in flow.parameters()}
+    stepped = 0
+
+    def count_step(opt: torch.optim.Optimizer, args: Any, kwargs: Any) -> None:
+        nonlocal stepped
+        if any(id(q) in own for g in opt.param_groups for q in g["params"]):
+            stepped += 1
+
+    saved = {k: flow.__dict__[k] for k in _OBJECTIVE_STATE if k in flow.__dict__}
+
+    def restore_label() -> None:
+        for k in _OBJECTIVE_STATE:
+            flow.__dict__.pop(k, None)
+        flow.__dict__.update(saved)
+
     flow.objective = OBJECTIVE_MINIMAL_VOLUME
     for q in frozen:
         q.requires_grad_(False)
+    handle = register_optimizer_step_post_hook(count_step)
     try:
         res = fit(flow, train_data, val_data, batch_size=batch_size, lr=lr, loss_fn=loss, **fit_kwargs)
+    except BaseException:
+        if stepped == 0:  # no update reached the weights: keep their previous label
+            restore_label()
+        raise
     finally:
+        handle.remove()
         for q in frozen:
             q.requires_grad_(True)
+    if res.restored_steps == 0:  # max_steps=0, every step non-finite, or the best state precedes all steps
+        restore_label()
     res.objective = OBJECTIVE_MINIMAL_VOLUME
     return res
 
@@ -424,13 +505,18 @@ def _context_rows(flow: Any, context: Optional[Tensor], n: int) -> Optional[Tens
 
 @torch.no_grad()
 def _latents(flow: Any, x: Tensor, context: Optional[Tensor], batch_size: int) -> Tensor:
+    """Latents ``f(x)`` on the flow's device and dtype; inputs are moved one batch at a time."""
     n = x.shape[0]
     ctx = _context_rows(flow, context, n)
+    ref = flow._ref()
     out = []
     with _eval_mode(flow):
         for i in range(0, n, batch_size):
+            xb = x[i : i + batch_size].to(device=ref.device, dtype=ref.dtype)
             cb = None if ctx is None else (ctx if ctx.shape[0] == 1 else ctx[i : i + batch_size])
-            out.append(flow.transform(x[i : i + batch_size], cb))
+            if cb is not None:
+                cb = cb.to(device=ref.device, dtype=ref.dtype)
+            out.append(flow.transform(xb, cb))
     return torch.cat(out)
 
 
