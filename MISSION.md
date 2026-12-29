@@ -112,6 +112,18 @@ good it is in general.
    review finds a new kind of mistake, add it to the review checklist.
 5. **Merge:** always by a maintainer, into `develop`.
 
+Supported range and when to stop review rounds: when a maintainer approves a
+proposal with numerical code (densities, tails, scores, special functions),
+the requirements state the supported range, e.g. "df in [0.5, 1e6], radii
+>= 1e-300, d <= 1e4, float32 and float64". The agents design and test for
+that range, and outside it results must not be silently wrong (raise, warn
+or document the limit). Review findings inside the range are fixed before
+the merge, including those at its ends. Findings that need inputs outside
+the stated range go into a follow-up issue labelled `edge-case` (example:
+#162), and the pull request can be merged without them; if no range was
+stated, the maintainer states it before deferring anything. When a review
+only finds such cases, that is the point to stop.
+
 Agent safety: the agents never hold a write token and never run a command
 outside a sandbox. The implementation agent has no shell; it runs commands only through the
 MCP tool of `sbx` (`.github/agent/`), a bubblewrap sandbox without network, secrets, other

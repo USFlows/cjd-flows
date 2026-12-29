@@ -33,6 +33,32 @@ mistake, with the PR number, and keep each item short and checkable.
   guards rounding, and never at inference on a quantity the user relies on.
   (#133)
 
+- **Complements and lower tails.** `log1p(-P)` loses `Q` when `P` is near
+  1, and `ndtr(z)` is 0 far in the lower tail although the value is
+  representable: compute the small side directly (`log_ndtr`, upper
+  incomplete functions, series near the boundary). Create tensors from Python
+  scalars directly in the working dtype (`torch.as_tensor(x,
+  dtype=float64)`), not via the default float32, and do not route internal
+  computations through public methods that cast to the module's dtype. (#160)
+- **Derivatives of iterative methods.** Values can converge before their
+  derivatives do. An iteration with early stopping gives wrong gradients if
+  it stops early while autograd or forward-mode AD (`torch.func`, dual
+  tensors) tracks it. For iterations that are exact after a finite number of
+  steps (e.g. Jacobi on a causal/triangular system, #159), run all those
+  steps under AD or use the exact sequential path. For general solvers
+  (fixed-point, Newton) with no finite exact count, use implicit
+  differentiation or a convergence test on the derivatives as well, and
+  document the accuracy. Test reverse- and forward-mode derivatives against
+  an exact reference, including inputs where the values converge after one
+  step. (#159)
+- **Ordering claims.** Monotonicity or a strict ranking ("larger radius,
+  lower score") is tested on a dense grid, with multimodal and widely
+  separated mixtures, and across the switch points of piecewise formulas,
+  not only on a few points of a smooth case. (#160)
+- **Monte Carlo at the edges.** Simulations and estimators stay stable at the
+  edges of the parameter range (heavy tails, tiny or huge scales, few
+  samples); check them there, not only at typical values. (#155)
+
 ## State
 
 - **Derived state vs. buffers.** Every value derived from parameters or
@@ -48,6 +74,14 @@ mistake, with the PR number, and keep each item short and checkable.
   `torch.no_grad()` and in eval mode where power iterations would otherwise
   update. (#133)
 
+- **Checkpoints.** Validate the shapes of loaded tensors against the module
+  before copying or mirroring them into derived state, and raise a clear
+  error on a mismatch. (#151)
+- **Keep factors explicit.** Do not fold several factors (scales, gains,
+  normalizers) into one when that loses information a later step needs
+  (an inverse, a bound, a separate learning rate); keep them as separate
+  modules or buffers. (#151)
+
 ## Shapes, devices and dtypes
 
 - **Device and dtype follow the input.** New tensors (`arange`, `zeros`,
@@ -58,6 +92,11 @@ mistake, with the PR number, and keep each item short and checkable.
   and test all three. (#133, #134)
 - **Batched work.** Move or convert data one batch at a time, not the whole
   dataset at once. (#134)
+
+- **Helpers that take data.** Functions such as `refit`, `fit_*` and scoring
+  helpers move the data to the module's device and dtype (or the module to
+  the data's) instead of assuming both match, e.g. held-out data on CPU after
+  training on CUDA. (#154)
 
 ## Preconditions and edge cases
 
@@ -76,6 +115,33 @@ mistake, with the PR number, and keep each item short and checkable.
   every closed-form quantity with an independent computation in float64
   (autograd Jacobian, `torch.linalg.slogdet`, brute-force integration,
   Monte Carlo) in the tests.
+
+- **Explicit overrides are respected downstream.** When a function accepts
+  an explicit `p`, `center`, base or similar override, every helper it calls
+  uses the override, not the module's default. Test with a non-default
+  value. (#154)
+- **Supported range.** If the task states a supported range (parameters,
+  sizes, dtypes), test its ends. Outside it, results must not be silently
+  wrong: raise, warn or document the limit. (#160, #162)
+
+## Design and tests
+
+- **Simplest approach.** If the task allows several approaches, take the
+  simplest one that meets it. No process-wide side effects (redirected file
+  descriptors, patched globals or environment) unless the task asks for
+  them: avoid what triggers a problem instead of catching its symptoms.
+  (#151, #158)
+- **Deterministic tests.** No exact comparisons of quantities that depend on
+  rounding (iteration counts, "converged after k steps", ties of floats):
+  build exact cases or use explicit tolerances well above the residual, and
+  make sure the result does not depend on the thread count or BLAS build.
+  The sandbox and CI machines differ. (#159)
+- **Valid references.** Where a test expects a finite value, check that the
+  reference (mpmath, closed form, sklearn) is finite and computed with the
+  precision it needs (`expm1`, enough digits): a reference that becomes
+  `inf` or `nan` can make a relative-error check pass for a wrong result.
+  Test intentional non-finite results (`-inf` for `log1mexp(0)`, NaN for a NaN
+  input) with explicit checks instead. (#160, #162)
 
 ## Security and process
 

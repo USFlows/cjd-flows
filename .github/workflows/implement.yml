@@ -365,6 +365,15 @@ jobs:
                Read .agent/checklist.md: it lists the mistakes code reviews found
                on earlier agent pull requests. Design for it from the start, and
                test every item that applies to your change.
+               If the task allows several approaches, choose the simplest one that
+               meets the requirements, and justify the choice in the PR description.
+               No process-wide side effects (redirected file descriptors, patched
+               globals, environment changes) unless the task asks for them: avoid
+               what triggers a problem instead of catching its symptoms.
+               If the task states a supported range (parameters, input sizes,
+               dtypes), design and test for that range; behaviour outside it must
+               not be silently wrong (raise, warn or document), but need not be
+               exact.
             2. Read the cited paper itself, not only the abstract: try
                https://arxiv.org/html/<id>, then the PDF. Check the claims the
                implementation relies on (theorem statements, their assumptions,
@@ -382,7 +391,8 @@ jobs:
             5. Do not commit, push or open anything; a later step does that. Write the
                pull request description to .agent/pr_body.md with these
                sections: Summary (start with "Closes #${{ env.ISSUE }}."), What was
-               implemented, Paper check (which claims you verified and where in the
+               implemented, Design choice (which approach and why, if there were
+               several), Paper check (which claims you verified and where in the
                paper they are stated), Why the log-determinant stays constant (or why
                the change does not affect it), Deviations from the proposal, Tests,
                Open questions for the maintainer. An independent reviewer checks the
@@ -492,7 +502,12 @@ jobs:
                densities, radii or coverage statements that do not hold, unhandled
                edge cases, state that goes stale, broken export or serialization.
                Also report security problems and gaps in the tests (a claimed
-               property that no test checks).
+               property that no test checks), and an approach that is much more
+               complex or fragile than one the task allows (process-wide side
+               effects, catching symptoms instead of avoiding the cause).
+               If .agent/task.md states a supported range, rate findings outside
+               it as low unless the result there is silently wrong without a
+               warning or documented limit.
             3. Verify suspicions by running code with mcp__sbx__run (a short
                `python -c` script, or a test). Report only findings you have
                confirmed or can argue concretely; no style remarks, no matters of
