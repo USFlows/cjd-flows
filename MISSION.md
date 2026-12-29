@@ -80,7 +80,8 @@ good it is in general.
 - Cite the original paper for every technique taken over, in the docstring and
   the PR.
 - The **learnable radial base distribution** is the contribution of VeriFlow
-  (Abu Zaid, Diekmann, Neider; AISoLA 2023). Draxler et al. (ICML 2024) are
+  (Abu Zaid, Diekmann, Neider; AISoLA 2023), first published in full at
+  AAAI 2026 (Abu Zaid, Neider, Yalciner). Cite both. Draxler et al. (ICML 2024) are
   cited only for the proof that volume-preserving flows with a fixed base are
   not universal, never for the learnable norm distribution.
 

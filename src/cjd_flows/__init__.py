@@ -27,7 +27,7 @@ from cjd_flows.models import TransformerFlow, USFlow, VeriFlow, make_base
 from cjd_flows.radial import RadialBase, RadialMixture
 from cjd_flows.train import fit
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 __all__ = [
     "Bijection", "Chain", "Flow", "BaseDistribution", "StandardNormal", "LikelihoodNotFittedWarning",
