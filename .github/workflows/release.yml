@@ -1,0 +1,118 @@
+# Release cascade, step 2 of 3 (see prepare-release.yml).
+#
+# - A merged PR `release/vX.Y.Z` -> develop gets a comment with a link that
+#   opens the PR develop -> main, titled "Release vX.Y.Z", with the release
+#   notes as description (the organization does not allow Actions to create
+#   PRs; a PR opened by a person runs CI the normal way).
+# - A merged PR "Release vX.Y.Z" develop -> main creates a *draft* GitHub
+#   release for the tag vX.Y.Z on the merge commit. Its notes are the
+#   announcement (docs/announcements/vX.Y.Z.md) and the changelog section
+#   (.github/release_notes.py). Publishing the draft is left to the
+#   maintainer: tick "Create a discussion for this release" (category
+#   Announcements) to post it in Discussions. Publishing starts publish.yml
+#   (PyPI, after the maintainer approves the `pypi` environment) and Zenodo's
+#   archiving. A draft starts none of these.
+name: Release
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [develop, main]
+
+permissions:
+  contents: read
+
+jobs:
+  link-main-pr:
+    if: >-
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.base.ref == 'develop' &&
+      startsWith(github.event.pull_request.head.ref, 'release/v') &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          persist-credentials: false
+
+      - name: Post the link for the PR develop -> main
+        run: |
+          version="${HEAD_REF#release/v}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::bad release branch: $HEAD_REF"; exit 1; }
+          grep -q "^version = \"$version\"" pyproject.toml || { echo "::error::pyproject.toml is not at $version"; exit 1; }
+          python3 -I .github/release_notes.py "$version" > "$RUNNER_TEMP/notes.md"
+          existing=$(gh pr list --base main --head develop --state open --json url -q '.[0].url // empty')
+          VERSION="$version" EXISTING="$existing" python3 -I - "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP/comment.md" <<'EOF'
+          import os, sys, urllib.parse
+          version, existing = os.environ["VERSION"], os.environ["EXISTING"]
+          notes = open(sys.argv[1], encoding="utf-8").read()
+          body = (f"Merging this PR creates the **draft** release v{version} on `main`. "
+                  "Publishing the draft uploads to PyPI and lets Zenodo archive the release.\n\n---\n\n"
+                  + notes)
+          if existing:
+              comment = (f"An open PR `develop -> main` exists already: {existing}. "
+                         f"Retitle it to \"Release v{version}\" before merging; the release "
+                         "notes are below.\n\n" + notes)
+          else:
+              def compare_url(link_body):
+                  return (f"{os.environ['REPO_URL']}/compare/main...develop?expand=1&"
+                          + urllib.parse.urlencode({"title": f"Release v{version}", "body": link_body},
+                                                   quote_via=urllib.parse.quote))
+              url = compare_url(body)
+              if len(url) > 6000:
+                  url = compare_url("Paste the release notes from the comment on the release PR here.")
+              fence = "~~~~"
+              while fence in body:
+                  fence += "~"
+              comment = (f"**[Open the release PR `develop -> main`]({url})** (title \"Release v{version}\"; "
+                         "keep it, the draft release is created from it).\n\n"
+                         "<details><summary>Description (raw Markdown)</summary>\n\n"
+                         f"{fence}markdown\n{body}\n{fence}\n\n</details>\n")
+          if len(comment) > 60000:
+              comment = comment[:60000] + "\n\n[truncated]"
+          open(sys.argv[2], "w").write(comment)
+          EOF
+          gh pr comment "$PR_NUMBER" --body-file "$RUNNER_TEMP/comment.md"
+
+  draft-release:
+    if: >-
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.head.ref == 'develop' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.title, 'Release v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          persist-credentials: false
+
+      - name: Create the draft release
+        run: |
+          version=$(python3 -I -c 'import re; print(re.search(r"^version = \"([^\"]+)\"", open("pyproject.toml").read(), re.M).group(1))')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::bad version: $version"; exit 1; }
+          if gh release view "v$version" >/dev/null 2>&1; then
+            echo "::error::a release v$version exists already"; exit 1
+          fi
+          python3 -I .github/release_notes.py "$version" > "$RUNNER_TEMP/notes.md"
+          title=$(python3 -I .github/release_notes.py --title "$version")
+          gh release create "v$version" --draft --target "$MERGE_SHA" \
+            --title "v$version${title:+ — $title}" --notes-file "$RUNNER_TEMP/notes.md"
+          echo "Draft release v$version created; publish it on the Releases page (tick \"Create a discussion for this release\", category Announcements)." >> "$GITHUB_STEP_SUMMARY"

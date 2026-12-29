@@ -8,6 +8,16 @@ uses [semantic versioning](https://semver.org/).
 
 ### Added
 
+- **Release pipeline** (adapted from AutStr): the manual workflow
+  `prepare-release.yml` lets a release agent (Opus, sandboxed like the
+  implementation agent) turn "Unreleased" into the version section, check
+  README and docs and write an announcement; fixed steps set the version and
+  push `release/vX.Y.Z`. `release.yml` links the PR `develop` -> `main` once
+  the release PR is merged and creates a draft GitHub release from the merge
+  into `main`. `publish.yml` now uploads to PyPI when a GitHub release is
+  published (instead of on tag pushes). The process is described in
+  MISSION.md.
+
 - **Parallel sampling for `TransformerAutoregressive`** (GS-Jacobi, Liu and
   Qin 2025, arXiv:2505.12849): `inverse(z, context, *, method="sequential" |
   "jacobi" | "gauss_seidel", tol=None, max_iter=None, block_size=None)`.
