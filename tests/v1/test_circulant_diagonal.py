@@ -220,13 +220,17 @@ def test_condition_number_bound(n, unit_det, soft):
     assert CirculantDiagonalLinear(4, max_log_modulus=None).max_condition_number is None
 
 
-@pytest.mark.parametrize("m, M", [(2, 120.0), (32, 8.0)])
-def test_max_condition_number_overflow_is_inf(m, M):
-    # explicit large bounds are accepted opt-outs; inspecting them must not raise OverflowError
-    layer = CirculantDiagonalLinear((6,), num_factors=m, max_log_modulus=M)
-    assert layer.max_condition_number == math.inf
-    assert torch.isfinite(layer.condition_number_bound())  # identity init: bound is 1
-    assert layer.condition_number_bound().item() == pytest.approx(1.0)
+@pytest.mark.parametrize("m, M", [(8, 40.0), (32, 8.0), (2, 14.0)])
+def test_bound_too_large_for_num_factors_raises(m, M):
+    # review (#146, re-review): the log-norm of W can reach 2 M (2m - 1); it must stay < 80
+    with pytest.raises(ValueError):
+        CirculantDiagonalLinear((6,), num_factors=m, max_log_modulus=M)
+
+
+@pytest.mark.parametrize("m", [1, 2, 3, 8])
+def test_largest_accepted_bound_max_condition_number_is_finite(m):
+    layer = CirculantDiagonalLinear((6,), num_factors=m, max_log_modulus=40.0 / (2 * m - 1))
+    assert math.isfinite(layer.max_condition_number)
 
 
 @pytest.mark.parametrize("n", [255, 256, 384])
@@ -306,13 +310,48 @@ def test_argument_validation():
     for bad in (0, -1, 1.5):
         with pytest.raises(ValueError):
             CirculantDiagonalLinear(4, num_factors=bad)
-    for bad in (0.0, -1.0, float("inf"), float("nan"), "none", "AUTO", 1e39, 701.0, 1e-46, 1e-7):
+    for bad in (0.0, -1.0, float("inf"), float("nan"), "none", "AUTO", 1e39, 41.0, 81.0, 700.0, 1e-46, 1e-7):
         with pytest.raises(ValueError):
             CirculantDiagonalLinear(4, max_log_modulus=bad)
 
 
 @pytest.mark.parametrize("soft", [True, False])
-@pytest.mark.parametrize("M", [1e-6, 700.0])
+def test_cd_unit_det_saturated_max_bound_is_finite_float32(soft):
+    """Review (#146): zero-sum centring doubles the raw bound; exp must stay finite."""
+    M = 40.0
+    layer = CirculantDiagonalLinear((4,), num_factors=1, max_log_modulus=M, soft_clamp=soft, unit_det=True)
+    with torch.no_grad():
+        layer.diag_log_modulus.copy_(torch.tensor([[4000.0, -4000.0, -4000.0, -4000.0]]))
+    s, _ = layer.log_moduli()
+    assert s.abs().max().item() < 2 * M
+    assert torch.isfinite(layer.weight()).all()
+    assert torch.isfinite(layer(torch.randn(3, 4))).all()
+
+
+@pytest.mark.parametrize("soft", [True, False])
+@pytest.mark.parametrize("unit_det", [False, True])
+@pytest.mark.parametrize("m", [2, 3])
+def test_cd_multi_factor_saturated_max_bound_is_finite_float32(m, unit_det, soft):
+    """Review (#146, re-review): W is a product of 2m - 1 factors; the largest accepted bound must stay finite."""
+    n = 4
+    layer = CirculantDiagonalLinear((n,), num_factors=m, max_log_modulus=40.0 / (2 * m - 1), soft_clamp=soft, unit_det=unit_det)
+    with torch.no_grad():
+        for p in (layer.diag_log_modulus, layer.freq_log_modulus):
+            p.fill_(4000.0)
+            if unit_det:
+                p.view(-1)[1::2] = -4000.0
+        if unit_det:
+            layer.diag_log_modulus.view(-1)[0] = 4000.0
+    W = layer.weight()
+    assert torch.isfinite(W).all()
+    y = layer(torch.randn(3, n))
+    assert torch.isfinite(y).all()
+    assert torch.isfinite(layer.inverse(y)).all()
+    assert torch.isfinite(layer.log_abs_det()).all()
+
+
+@pytest.mark.parametrize("soft", [True, False])
+@pytest.mark.parametrize("M", [1e-6, 40.0 / 3])
 def test_extreme_accepted_max_log_modulus_is_finite_in_float32(M, soft):
     # regression: M = 1e39 / 1e-46 used to give NaN (soft) or a RuntimeError (hard) in float32
     torch.manual_seed(0)

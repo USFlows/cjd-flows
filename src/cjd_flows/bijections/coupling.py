@@ -345,7 +345,9 @@ class GINCoupling(_SplitCoupling):
             (vectors: ``(B, 2 * D_b)``), or a factory ``f(shape_a, out_shape)``
             where ``out_shape`` already has the doubled channel count.
         split, parity, seed: see :func:`split_indices`.
-        clamp: soft bound of the raw log-scale (``None`` disables it).
+        clamp: soft bound of the raw log-scale (``None`` disables it); a float must lie in
+            ``[1e-6, 40]``, otherwise ``ValueError``. The cap keeps ``exp`` of the
+            zero-sum centred log-scale (below ``2 * clamp``) finite in float32.
     """
 
     _out_factor = 2

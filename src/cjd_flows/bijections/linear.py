@@ -92,9 +92,11 @@ def _channel_view(v: Tensor, x: Tensor) -> Tensor:
 
 #: accepted range of a float log-scale bound; outside it the clamp ``M tanh(s / M)`` is not
 #: representable in float32 (``M -> inf`` or ``0`` gives NaN, a negative ``M`` flips the hard
-#: clamp) and above ``ln(float64 max) ≈ 709`` it bounds nothing
+#: clamp). The maximum keeps ``exp`` finite in float32 (``ln(FLT_MAX) ≈ 88.7``) also after
+#: zero-sum centring (``unit_det``, GIN, TransformerAR), which can give an effective log-scale of
+#: up to ``2 M (1 - 1/n) < 2 M = 80``
 MIN_LOG_BOUND = 1e-6
-MAX_LOG_BOUND = 700.0
+MAX_LOG_BOUND = 40.0
 
 
 def _validate_log_bound(name: str, value: Optional[float]) -> Optional[float]:
@@ -220,12 +222,13 @@ class LULinear(ChannelLinear):
             (with ``identity_init=False`` the orthogonal init is then ``P^T Q``).
         prior_scale: scale ``σ`` of the bilateral log-normal prior used by
             :meth:`log_prior` (``None`` disables the prior).
-        max_log_scale: bound on each ``|log_s|``, a float in ``[1e-6, 700]``
+        max_log_scale: bound on each ``|log_s|``, a float in ``[1e-6, 40]``
             (other values, including ``0``, negative and non-finite ones, raise
-            ``ValueError``); ``None`` disables clamping. The range only guards
-            against NaN: in float32 a bound above about 88 does not keep the
-            weight finite once ``|log_s|`` grows past it (use float64 or a
-            smaller bound; the default is 8).
+            ``ValueError``); ``None`` disables clamping. The range is chosen so
+            that ``exp`` of the effective log-scale is finite in float32, also
+            after the zero-sum centring of ``unit_det`` (effective range below
+            ``2 M``); the default is 8. At a bound near 40 the weight is badly conditioned and a
+            float32 round trip is not accurate.
         soft_clamp: use a smooth ``tanh`` clamp instead of a hard clamp.
         bias: whether to learn a bias.
     """
@@ -563,8 +566,10 @@ class CirculantDiagonalLinear(ChannelLinear):
             range within a factor, and with it the conditioning bound, is
             unchanged (but individual log-moduli may then leave ``[-M, M]``).
         max_log_modulus: bound ``M`` on every log-modulus, a float in
-            ``[1e-6, 700]`` (other values raise ``ValueError``; use ``None``
-            for no bound); ``"auto"`` (default) is ``ln(1e4) / (2 (2m - 1))``,
+            ``[1e-6, 40 / (2m - 1)]``, so that ``W`` (a product of ``2m - 1``
+            factors, each with log-modulus below ``2M`` even after ``unit_det``
+            centring) and ``W^{-1}`` stay finite in float32 (other values raise
+            ``ValueError``; use ``None`` for no bound); ``"auto"`` (default) is ``ln(1e4) / (2 (2m - 1))``,
             giving ``cond(W) <= 1e4`` (see above); larger values or ``None``
             can make float32 round trips inaccurate (see above).
         soft_clamp: use the smooth clamp ``M tanh(s / M)`` instead of a hard
@@ -584,7 +589,7 @@ class CirculantDiagonalLinear(ChannelLinear):
     #: ``ln(1e4) / 2 ≈ 4.6`` so that :attr:`max_condition_number` ``= exp(2 budget) = 1e4``
     AUTO_LOG_MODULUS_BUDGET = math.log(AUTO_MAX_CONDITION_NUMBER) / 2
     #: accepted range of a float ``max_log_modulus``; outside it the clamp is not
-    #: representable in float32 (NaN) and above ``ln(float64 max) ≈ 709`` it bounds nothing
+    #: representable in float32 (NaN) and above 40 ``exp`` is not safely finite in float32 after centring
     MIN_LOG_MODULUS_BOUND = MIN_LOG_BOUND
     MAX_LOG_MODULUS_BOUND = MAX_LOG_BOUND
 
@@ -607,6 +612,12 @@ class CirculantDiagonalLinear(ChannelLinear):
                 raise ValueError(f"max_log_modulus must be a number, 'auto' or None, got {max_log_modulus!r}")
             max_log_modulus = self.AUTO_LOG_MODULUS_BUDGET / (2 * m - 1)
         max_log_modulus = _validate_log_bound("max_log_modulus", max_log_modulus)
+        if max_log_modulus is not None and 2 * max_log_modulus * (2 * m - 1) > 2 * MAX_LOG_BOUND:
+            raise ValueError(
+                f"max_log_modulus={max_log_modulus} is too large for num_factors={m}: the log-norm of W can reach "
+                f"2 M (2m - 1) and must stay below {2 * MAX_LOG_BOUND} (finite in float32); "
+                f"use max_log_modulus <= {MAX_LOG_BOUND / (2 * m - 1):.4g}"
+            )
         self.num_factors = m
         self.unit_det = unit_det
         self.max_log_modulus = max_log_modulus

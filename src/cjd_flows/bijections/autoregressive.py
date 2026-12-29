@@ -236,7 +236,9 @@ class TransformerAutoregressive(VolumePreserving):
         context_dim: context size (``0``: unconditional).
         reverse: process the tokens in reverse order.
         scale: add zero-sum log-scales per token (see above).
-        clamp: soft bound of the raw log-scale (``None`` disables it).
+        clamp: soft bound of the raw log-scale (``None`` disables it); a float must lie in
+            ``[1e-6, 40]``, otherwise ``ValueError``. The cap keeps ``exp`` of the
+            zero-sum centred log-scale (below ``2 * clamp``) finite in float32.
         qk_norm: RMSNorm on per-head queries/keys.
         nonlinearity: token MLP activation (default GELU).
         grad_checkpointing: recompute block activations in backward.
