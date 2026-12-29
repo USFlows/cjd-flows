@@ -14,16 +14,45 @@ See {doc}`design` for the full contract and the conventions.
 
 All layers live in {mod}`cjd_flows.bijections`.
 
+### Coupling layers
+
+Half of the coordinates are shifted (or scaled) by a conditioner that sees
+the other half; forward and inverse are one pass each.
+
 | Block | Determinant | Piecewise affine* | Notes |
 |---|---|---|---|
 | `SplitAdditiveCoupling` | 1 | ✓ | NICE/Jet-style split (channel, checkerboard, row/col, random) |
 | `MaskedAdditiveCoupling` | 1 | ✓ | Masked formulation of the original USFlows |
 | `GINCoupling` | 1 | ✗ | Affine coupling with zero-sum, bounded log-scale (Sorrenson et al. 2020) |
+
+### Autoregressive layers
+
+Each coordinate (or token) is transformed given the previous ones: more
+expressive than coupling, but the inverse is sequential unless stated
+otherwise.
+
+| Block | Determinant | Piecewise affine* | Notes |
+|---|---|---|---|
 | `ShiftAutoregressive` | 1 | ✓ | MADE shifts: more expressive than coupling; inverse is sequential |
 | `MaskedConvAutoregressive` | 1 | ✓ | PixelCNN-style shift layer (experimental) |
-| `TransformerAutoregressive` | 1 | ✗ | Causal transformer over tokens (TarFlow-style); shift or zero-sum scale + shift; KV-cached inverse |
+| `TransformerAutoregressive` | 1 | ✗ | Causal transformer over tokens (TarFlow-style); shift or zero-sum scale + shift; KV-cached inverse, or parallel GS-Jacobi sampling (`transformer_inverse`) |
+
+### Mixing layers
+
+Invertible linear maps that mix channels between the nonlinear layers.
+
+| Block | Determinant | Piecewise affine* | Notes |
+|---|---|---|---|
 | `LULinear` | free / 1 (`unit_det=True`) | ✓ | One-star (1×1) channel mixing; log-normal prior on the diagonal |
+| `CirculantDiagonalLinear` | free / 1 (`unit_det=True`) | ✓ | Diagonal and circulant factors (CDFlow, Feng and Liao 2025); `O(mC)` parameters, FFT forward/inverse, certified condition-number bound |
 | `HouseholderLinear`, `OrthogonalLinear` (Cayley / exp) | ±1 | ✓ | Isometric mixing, condition number 1 |
+
+### Scaling, shifts and reshapes
+
+Helper layers for normalization, the global scale and changes of shape.
+
+| Block | Determinant | Piecewise affine* | Notes |
+|---|---|---|---|
 | `ActNorm` | free / 1 (`zero_sum=True`) | ✓ | Data-dependent initialization |
 | `GlobalScale` | `s^D` | ✓ | The single "uniform scaling" parameter |
 | `Shift` | 1 | ✓ | Per-coordinate bias, initialized to centre the latents of the first batch |
@@ -39,7 +68,12 @@ identity. They optionally use spectral normalization. For `MLP` and ungated
 `ConvNet` conditioners without normalization layers, `lipschitz_upper_bound`
 gives an upper bound `L` on the conditioner's Lipschitz constant (evaluation
 mode), and hence bi-Lipschitz bounds `1 + L` for additive couplings; `MADE` and
-`JetConditioner` are not supported.
+`JetConditioner` are not supported. `LipschitzMLP` (sandwich layers, Wang and
+Manchester, ICML 2023) is `gamma`-Lipschitz by construction for all parameter
+values, so additive couplings built on it are certified `(1 + gamma)`-bi-Lipschitz;
+`to_sequential()` builds an equivalent solve-free stack (piecewise affine
+with ReLU) for verification, and `to_onnx` exports such flows through
+solve-free snapshots (see {doc}`api/conditioners`).
 
 ## Base distributions
 
