@@ -14,6 +14,11 @@ please also cite:
 > Scaling Flows: A Density-Aligned Approach to Deep One-Class Classification.
 > arXiv:2510.09452. <https://arxiv.org/abs/2510.09452>
 
+To cite the software itself (for example a specific version used in an
+experiment), use its Zenodo DOI [10.5281/zenodo.25764654](https://doi.org/10.5281/zenodo.25764654),
+which always resolves to the latest version; each release also has its own
+version DOI on that page.
+
 The repository provides
 [`CITATION.cff`](https://github.com/USFlows/cjd-flows/blob/main/CITATION.cff)
 (GitHub's "Cite this repository" widget) and

@@ -6,6 +6,12 @@ uses [semantic versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Zenodo DOI for the software: `CITATION.cff` carries the concept DOI
+  10.5281/zenodo.25764654 (all versions), and the README has a DOI badge and
+  explains when to cite the software rather than the paper.
+
 ## [1.2.0] - 2026-12-29
 
 This release extends the statistical tooling on the latent space: an anomaly
