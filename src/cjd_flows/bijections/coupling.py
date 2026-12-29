@@ -25,6 +25,7 @@ from typing import Callable, Optional, Tuple, Union
 import torch
 from torch import Tensor, nn
 
+from cjd_flows.bijections.linear import _validate_log_bound
 from cjd_flows.core import ShapeLike, VolumePreserving, as_shape
 
 __all__ = [
@@ -344,7 +345,9 @@ class GINCoupling(_SplitCoupling):
             (vectors: ``(B, 2 * D_b)``), or a factory ``f(shape_a, out_shape)``
             where ``out_shape`` already has the doubled channel count.
         split, parity, seed: see :func:`split_indices`.
-        clamp: soft bound of the raw log-scale (``None`` disables it).
+        clamp: soft bound of the raw log-scale (``None`` disables it); a float must lie in
+            ``[1e-6, 40]``, otherwise ``ValueError``. The cap keeps ``exp`` of the
+            zero-sum centred log-scale (below ``2 * clamp``) finite in float32.
     """
 
     _out_factor = 2
@@ -352,7 +355,7 @@ class GINCoupling(_SplitCoupling):
 
     def __init__(self, event_shape, conditioner, split="channel", parity=0, seed=0, clamp: Optional[float] = 2.0):
         super().__init__(event_shape, conditioner, split, parity, seed)
-        self.clamp = clamp
+        self.clamp = _validate_log_bound("clamp", clamp)
         self.piecewise_affine = False
 
     def _scale_shift(self, params: Tensor) -> Tuple[Tensor, Tensor]:

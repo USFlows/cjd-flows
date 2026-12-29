@@ -19,7 +19,8 @@ uses [semantic versioning](https://semver.org/).
   `M = ln(1e4) / (2 (2m - 1))`, about 1.5 for `m = 2`), so the certified
   condition number is at most `1e4`, float32 round trips stay accurate and
   `log_abs_det()` stays consistent with the map; scale is left to `ActNorm`.
-  Larger float values (up to 700; values outside `[1e-6, 700]` raise
+  Larger float values (up to `40 / (2m - 1)`, so that the product of the `2m - 1`
+  factors stays finite in float32; values outside `[1e-6, 40 / (2m - 1)]` raise
   `ValueError`) or `max_log_modulus=None` opt out and can make float32
   round trips inaccurate. Log-determinant over the
   full spectrum, optional `unit_det` (zero-sum log-moduli), and certified bounds
@@ -69,6 +70,24 @@ uses [semantic versioning](https://semver.org/).
   hundreds, optional projection onto strictly decreasing profiles via a concave
   majorant). Only for strictly decreasing profiles do latent and HDR calibration
   coincide.
+
+### Fixed
+
+- `LULinear(max_log_scale=...)` is validated like
+  `CirculantDiagonalLinear(max_log_modulus=...)`: a float must be finite and
+  lie in `[1e-6, 40]` (finite in float32), otherwise `ValueError` (`None` still means no clamp).
+  Before, `0`, `inf`, `1e39` and `1e-46` gave an all-NaN layer (or a float32
+  `RuntimeError`) and a negative bound such as `-2` silently gave
+  `log_diag() = -2` and a log-determinant of `-6` instead of `0` at identity
+  initialisation. The check is one shared helper in `cjd_flows.bijections.linear`;
+  `GINCoupling(clamp=...)` and `TransformerAutoregressive(clamp=...)`, which
+  write the same soft clamp inline and gave NaN for the same values, use it too.
+  Zero-sum centring (`unit_det`, GIN, TransformerAR) can double the raw
+  log-scale (effective value below `2 M`), so the maximum 40 gives `2 M = 80 <
+  ln(FLT_MAX) ≈ 88.7`: an accepted bound keeps `exp` finite in float32 even
+  after centring (a round trip at that conditioning is not accurate).
+  `CirculantDiagonalLinear` multiplies `2m - 1` factors, so it additionally
+  requires `2 M (2m - 1) <= 80`, i.e. `M <= 40 / (2m - 1)`.
 
 ### Changed
 
