@@ -17,7 +17,8 @@ uses [semantic versioning](https://semver.org/).
   `fit`; freezes the trailing `GlobalScale` layers when the centre is zero,
   the only case in which the loss is scale invariant),
   and `refit_base` (maximum-likelihood refit of the radial base's norm law,
-  optionally its centre, with `f` frozen). Calibrate the region afterwards
+  optionally its centre, with `f` frozen; raises `ValueError` and leaves the
+  flow unlabelled if no state has a finite NLL). Calibrate the region afterwards
   with `ConformalRegion`.
 - `fit(..., loss_fn=...)`: a custom objective `(flow, x, context) -> scalar`
   replaces the likelihood, keeping EMA, clipping, schedule, early stopping and
@@ -43,7 +44,11 @@ uses [semantic versioning](https://semver.org/).
   `one_class_protocol` takes them from `fit_kwargs`.
 - `fit(..., drop_last=False)`: optionally drop the incomplete last training
   batch. `fit_minimal_volume` enables it when the data has at least
-  `batch_size` points and warns if any training batch has `n * alpha < 1`.
+  `batch_size` points and warns if any training batch has `n * alpha < 1`
+  (for a `DataLoader`, batch sizes follow the length of its sampler).
+- `fit`: a non-finite validation loss (now also `-inf`, e.g. a degenerate
+  minimal-volume region) is never taken as the best state for
+  `restore="best"` or as an improvement for early stopping.
 - `TrainResult.restored_steps`: the number of successful optimizer steps
   contained in the weights the flow holds after `fit`.
 

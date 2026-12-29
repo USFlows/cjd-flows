@@ -306,6 +306,24 @@ def test_fit_hook_guards():
     assert res.stopped_early and len(res.val_losses) == res.epochs < 50
 
 
+def test_fit_best_state_ignores_non_finite_validation_loss():
+    """Same mistake as review finding 2 (PR #154) in ``fit``: a -inf validation loss is never the best state."""
+    x = torch.randn(64, 2)
+    calls = {"val": 0}
+
+    def loss(f, xb, c):
+        out = minimal_volume_loss(f, xb, c, alpha=0.2)
+        if xb.shape[0] == 7:  # the validation batch
+            calls["val"] += 1
+            if calls["val"] == 2:  # epoch 2: a degenerate (-inf) validation value
+                return out * 0 - math.inf
+        return out
+
+    res = fit(_tiny(), x, x[:7], epochs=4, batch_size=32, loss_fn=loss, val_batch_size=7)
+    assert res.val_losses[1] == -math.inf
+    assert res.best_epoch != 2 and math.isfinite(res.best_val_loss)
+
+
 def test_mle_fit_relabels_flow():
     flow = _tiny()
     flow.objective = "minimal_volume"
@@ -632,6 +650,24 @@ def test_fit_minimal_volume_drops_incomplete_last_batch(monkeypatch):
         fit(_tiny(), x[:10], batch_size=64, drop_last=True)
 
 
+def test_fit_minimal_volume_batch_warning_uses_sampler_length(monkeypatch):
+    """Review finding 1 (PR #154): the epoch size of a DataLoader is its sampler length, not the dataset length."""
+    sizes = _record_batch_sizes(monkeypatch)
+    ds = torch.utils.data.TensorDataset(torch.randn(2000, 2))
+    sampler = torch.utils.data.RandomSampler(ds, replacement=True, num_samples=1010)
+    loader = torch.utils.data.DataLoader(ds, batch_size=1000, sampler=sampler)
+    with pytest.warns(UserWarning, match="batch of 10 points"):
+        fit_minimal_volume(_tiny(), loader, epochs=1, alpha=0.05)
+    assert set(sizes) == {10, 1000}
+    # a sampler drawing more points than the dataset holds: 2 full batches, no warning
+    small =torch.utils.data.TensorDataset(torch.randn(500, 2))
+    loader = torch.utils.data.DataLoader(small, batch_size=1000,
+                                         sampler=torch.utils.data.RandomSampler(small, True, num_samples=2000))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        fit_minimal_volume(_tiny(), loader, epochs=1, alpha=0.05)
+
+
 def test_fit_minimal_volume_with_batch_context():
     torch.manual_seed(0)
     flow = USFlow((2,), blocks=2, hidden=(8,), base="gg", context_dim=1)
@@ -867,3 +903,107 @@ def test_refit_base_errors_and_mle_label():
     with pytest.raises(ValueError):
         refit_base(flow, x[:0])
     assert refit_base(flow, x, steps=5).objective == "mle"  # an MLE flow stays "mle"
+
+
+@pytest.mark.parametrize("value", [-math.inf, math.inf, math.nan])
+def test_refit_base_refuses_non_finite_nll(value):
+    """Review finding 2 (PR #154): finite latents with a non-finite log-profile are not marked as refitted."""
+    flow = _small_flow()
+    flow.objective = "minimal_volume"
+    norm0 = copy.deepcopy(flow.base.norm.state_dict())
+    loc0 = flow.base.loc.clone()
+    params = list(flow.base.norm.parameters())
+
+    def bad_profile(r):  # e.g. overflow of the norm law; keeps the parameters in the graph
+        return torch.full_like(r, value) + 0.0 * sum(q.sum() for q in params)
+
+    flow.base.norm.log_profile = bad_profile
+    x = torch.randn(50, 2, dtype=torch.float64)
+    with pytest.raises(ValueError, match="finite NLL"):
+        refit_base(flow, x, steps=10, eval_every=2)
+    assert flow.objective == "minimal_volume" and not likelihood_is_fitted(flow)
+    del flow.base.norm.log_profile
+    for k, v in flow.base.norm.state_dict().items():
+        assert torch.equal(v, norm0[k])
+    assert torch.equal(flow.base.loc, loc0)
+
+
+@pytest.mark.parametrize("value", [math.inf, math.nan])
+def test_refit_base_non_finite_initial_nll_warns(value):
+    """Internal review: a non-finite initial NLL (nan, or -inf from a diverging density) followed by finite
+    states keeps the best finite state, warns, and reports fields consistently."""
+    flow = _small_flow()
+    flow.objective = "minimal_volume"
+    orig = flow.base.norm.log_profile
+    calls = {"n": 0}
+
+    def first_call_bad(r):  # only the initial mean_nll sees the non-finite value
+        calls["n"] += 1
+        out = orig(r)
+        return out + value if calls["n"] == 1 else out
+
+    flow.base.norm.log_profile = first_call_bad
+    x = torch.randn(50, 2, dtype=torch.float64)
+    with pytest.warns(RuntimeWarning, match="initial NLL"):
+        res = refit_base(flow, x, steps=10, eval_every=2)
+    del flow.base.norm.log_profile
+    before_expected = -math.inf if value == math.inf else math.nan
+    assert (math.isnan(res.nll_before) and math.isnan(before_expected)) or res.nll_before == before_expected
+    assert math.isfinite(res.nll_after)
+    assert res.objective == "minimal_volume+refit_base" == flow.objective
+    # the kept state is the reported one
+    assert evaluate_nll(flow, x) == pytest.approx(res.nll_after, rel=1e-9, abs=1e-9)
+
+
+def _first_call_offset(flow, value):
+    orig = flow.base.norm.log_profile
+    calls = {"n": 0}
+
+    def first_call_bad(r):
+        calls["n"] += 1
+        out = orig(r)
+        return out + value if calls["n"] == 1 else out
+
+    flow.base.norm.log_profile = first_call_bad
+
+
+def test_refit_base_plus_inf_initial_nll_no_warning():
+    """Re-review: an initial NLL of +inf (density 0 at a latent) is improved upon by any finite state, so
+    nll_after <= nll_before holds and no warning claiming otherwise is emitted."""
+    flow = _small_flow()
+    flow.objective = "minimal_volume"
+    _first_call_offset(flow, -math.inf)
+    x = torch.randn(50, 2, dtype=torch.float64)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        res = refit_base(flow, x, steps=10, eval_every=2)
+    del flow.base.norm.log_profile
+    assert res.nll_before == math.inf
+    assert math.isfinite(res.nll_after) and res.nll_after <= res.nll_before
+    assert res.objective == "minimal_volume+refit_base" == flow.objective
+    assert evaluate_nll(flow, x) == pytest.approx(res.nll_after, rel=1e-9, abs=1e-9)
+
+
+def test_refit_base_warning_as_error_after_labelling():
+    """Re-review: with RuntimeWarning turned into an error, the refitted base is already labelled when the
+    warning is raised, so base state and objective stay consistent."""
+    flow = _small_flow()
+    flow.objective = "minimal_volume"
+    _first_call_offset(flow, math.nan)
+    x = torch.randn(50, 2, dtype=torch.float64)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        with pytest.raises(RuntimeWarning, match="initial NLL"):
+            refit_base(flow, x, steps=10, eval_every=2)
+    del flow.base.norm.log_profile
+    assert flow.objective == "minimal_volume+refit_base"
+
+
+def test_refit_base_finite_initial_nll_no_warning():
+    flow = _small_flow()
+    flow.objective = "minimal_volume"
+    x = torch.randn(50, 2, dtype=torch.float64)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        res = refit_base(flow, x, steps=10, eval_every=2)
+    assert math.isfinite(res.nll_before) and res.nll_after <= res.nll_before

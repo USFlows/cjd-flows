@@ -262,12 +262,21 @@ def minimal_volume_loss(
 
 
 def _num_points(data: Any) -> Optional[int]:
-    """Number of samples of a tensor, dataset or DataLoader, or ``None`` if unknown."""
+    """Number of samples per epoch of a tensor, dataset or DataLoader, or ``None`` if unknown.
+
+    For a DataLoader this is the length of its sampler (a sampler may draw
+    fewer or more points than the dataset holds, e.g.
+    ``RandomSampler(ds, num_samples=m)``), falling back to the dataset length
+    only if the sampler has no length.
+    """
     try:
         if isinstance(data, Tensor):
             return int(data.shape[0])
         if isinstance(data, DataLoader):
-            return len(data.dataset)  # type: ignore[arg-type]
+            try:
+                return len(data.sampler)  # type: ignore[arg-type]
+            except TypeError:  # e.g. the infinite sampler of an IterableDataset
+                return len(data.dataset)  # type: ignore[arg-type]
         return len(data)
     except TypeError:
         return None
@@ -467,8 +476,13 @@ class RefitBaseResult:
     Attributes:
         nll_before, nll_after: mean negative log-likelihood (nats per sample)
             of the flow on the refit data before and after the refit.
-            ``nll_after <= nll_before`` always (the best evaluated state is
-            kept, the initial one included).
+            If ``nll_before`` is finite or ``+inf`` (base density 0 at some
+            latent), ``nll_after <= nll_before`` (the best evaluated state is
+            kept, the initial one included; a non-finite initial state is
+            never kept). If ``nll_before`` is ``nan`` or ``-inf`` (a density
+            that diverges at a latent), ``nll_after`` is the best *finite*
+            NLL, the comparison does not hold and :func:`refit_base` emits a
+            ``RuntimeWarning``. ``nll_after`` is always finite.
         n: number of points.
         objective: the flow's objective afterwards.
     """
@@ -538,8 +552,12 @@ def refit_base(
     no gradients; ``f`` is not changed), then the learnable parameters of
     ``flow.base.norm`` (and ``flow.base.loc`` if ``refit_center``) are fitted
     with Adam to maximise the mean ``log p_Z(z)``. The full-data NLL is
-    evaluated every ``eval_every`` steps and the best state, the initial one
-    included, is kept, so the NLL on ``x`` never gets worse. Use **held-out**
+    evaluated every ``eval_every`` steps and the best state with a finite NLL,
+    the initial one included, is kept, so a finite NLL on ``x`` never gets
+    worse. A non-finite initial NLL is always replaced by the best finite
+    state; for ``+inf`` (density 0 at some latent) that is an improvement,
+    for ``nan`` or ``-inf`` (the norm density diverges at some latent, e.g.
+    at ``r = 0``) a ``RuntimeWarning`` says so. Use **held-out**
     data (not the OneFlow training data), so that the reported NLL is not
     optimistically biased.
 
@@ -581,7 +599,9 @@ def refit_base(
 
     Raises:
         ValueError: if the base is not a ``RadialBase`` or has no learnable
-            norm parameters, or for invalid arguments.
+            norm parameters, or for invalid arguments; also if no evaluated
+            state (the initial one included) has a finite full-data NLL, in
+            which case the base and the objective are left unchanged.
     """
     base = getattr(flow, "base", None)
     hint = (
@@ -641,19 +661,37 @@ def refit_base(
             opt.step()
         if step % eval_every == 0 or step == steps:
             v = mean_nll()
-            if v < best:
+            if math.isfinite(v) and v < best:  # a non-finite NLL (inf, -inf, nan) is never a candidate
                 best, best_state = v, snapshot()
     opt.zero_grad(set_to_none=True)
     with torch.no_grad():
         base.norm.load_state_dict(best_state[0])  # also refreshes derived state via load hooks
         base.loc.copy_(best_state[1])
-
+    if not math.isfinite(best):
+        # no evaluated state, the initial one included, has a finite likelihood: the base is left
+        # as it was and the flow is not labelled as refitted
+        raise ValueError(
+            f"refit_base found no base state with a finite NLL on x (initial NLL {before}); the base's log-profile "
+            "is not finite at these latents (e.g. overflow of the norm distribution). The base is unchanged and "
+            "the flow is not marked as refitted; check the data scale or use float64"
+        )
     objective = str(getattr(flow, "objective", OBJECTIVE_MLE))
     if objective != OBJECTIVE_MLE and not objective.endswith(REFIT_BASE_SUFFIX):
         flow.objective = objective + REFIT_BASE_SUFFIX
+    # Warn only where nll_after <= nll_before fails: nan, or -inf (density diverging at a latent).
+    # For +inf (density 0 at a latent) any finite best is smaller, so the comparison holds.
+    # Emitted after labelling, so that -W error leaves the flow in a consistent state.
+    if math.isnan(before) or before == -math.inf:
+        warnings.warn(
+            f"refit_base: the initial NLL on x is {before} (nan, or -inf because the base density diverges at "
+            f"some latent), so it was replaced by the best finite state with NLL {best}. nll_after <= nll_before "
+            "does not hold for this result",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     return RefitBaseResult(
         nll_before=before,
-        nll_after=best if math.isfinite(best) else before,
+        nll_after=best,
         n=int(n),
         objective=str(getattr(flow, "objective", OBJECTIVE_MLE)),
     )

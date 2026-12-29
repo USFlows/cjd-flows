@@ -645,8 +645,10 @@ def fit(
         early_stopping_patience: stop after this many epochs without
             validation improvement (requires ``val_data``).
         max_steps: hard limit on optimizer steps (also sets the schedule length).
-        restore: weights to keep at the end: ``"best"`` (best validation;
-            falls back to ``"ema"``/``"last"`` without validation data),
+        restore: weights to keep at the end: ``"best"`` (best finite
+            validation loss; non-finite values, including ``-inf``, never
+            count as an improvement; falls back to ``"ema"``/``"last"``
+            without validation data or without a finite validation loss),
             ``"last"`` or ``"ema"``.
         device: training device (default: the flow's device). The flow is moved there.
         num_workers: DataLoader workers for generic datasets.
@@ -876,7 +878,9 @@ def fit(
                             flow, val_data, val_bs, device, batch_context=batch_context, amp=amp,
                             pad_context=val_pad, allow_unfitted_likelihood=True,
                         )
-                if val_loss < best:
+                # a non-finite validation loss (e.g. -inf for a degenerate minimal-volume region)
+                # is never the best state
+                if math.isfinite(val_loss) and val_loss < best:
                     best = val_loss
                     res.best_val_loss = val_loss
                     res.best_epoch = epoch
