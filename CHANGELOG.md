@@ -17,7 +17,9 @@ uses [semantic versioning](https://semver.org/).
   `conformal_outlier_test` (latent norm scores, marginal or conditional
   p-values, BH), which returns the rejection mask together with the latent
   radius `r` such that `reject == (scores > r)`: the rejection set is the
-  complement of one latent ball. Storey's `lambda` must lie on the grid
+  complement of one latent ball (scores and radius are returned in the common
+  dtype of calibration and test scores, so this holds for mixed dtypes too).
+  Storey's `lambda` must lie on the grid
   `K / (n + 1)` required by the paper's Theorem 3. The BH comparison
   `p_(k) <= k alpha / m` is decided in exact rational arithmetic, so p-values
   that tie with a threshold (the normal case on the conformal grid

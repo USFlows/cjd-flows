@@ -309,6 +309,23 @@ def test_rejection_set_with_tied_scores():
     assert res.reject[3:6].all() and not res.reject[:3].any()
 
 
+@pytest.mark.parametrize("cal_dtype, test_dtype", [(torch.float64, torch.float32), (torch.float32, torch.float64)])
+def test_rejection_set_with_mixed_score_dtypes(cal_dtype, test_dtype):
+    # Review finding 1 on #152: the calibration radius 1 - 2**-26 rounds to 1.0 in
+    # float32, so casting it to a float32 test score dtype broke reject == (scores > radius)
+    flow = Flow(Identity(), StandardNormal((1,))).double()
+    x_cal = torch.full((9, 1), 1 - 2**-26, dtype=torch.float64).to(cal_dtype)
+    x_test = torch.ones(1, 1, dtype=test_dtype)
+    res = conformal_outlier_test(flow, x_cal, x_test, alpha=0.1)
+    common = torch.promote_types(cal_dtype, test_dtype)
+    assert res.scores.dtype == common and res.radius.dtype == common
+    assert torch.equal(res.reject, res.scores > res.radius)
+    if cal_dtype == torch.float64:
+        # p = 1 / 10 <= 1 * 0.1 / 1: rejected, strictly beyond the float64 radius
+        assert res.pvalues.item() == pytest.approx(0.1) and res.reject.item()
+        assert res.radius.item() == 1 - 2**-26
+
+
 def test_radius_matches_model_level_set_for_exact_model():
     # all-inlier batch, alpha small: few rejections; compare the radius scale with the model radius
     flow = _flow(2.0, monotone=True)

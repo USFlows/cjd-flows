@@ -745,8 +745,10 @@ class OutlierTestResult:
         reject: boolean mask ``(m,)`` of the points flagged as outliers.
         pvalues: conformal p-values ``(m,)`` (float64), marginal or
             calibration-conditional.
-        scores: latent norm scores ``(m,)`` of the test points.
-        radius: latent radius ``r`` (0-dim tensor, dtype of the scores) with
+        scores: latent norm scores ``(m,)`` of the test points, in the
+            common (promoted) dtype of calibration and test scores, i.e. the
+            dtype in which the ranks were computed.
+        radius: latent radius ``r`` (0-dim tensor, dtype of ``scores``) with
             ``reject == (scores > r)``. The rejection region is the complement
             of the closed latent ball ``B_p(c, r)``. ``inf`` if nothing is
             rejected at the BH threshold, ``-inf`` if every point would be.
@@ -878,7 +880,12 @@ def conformal_outlier_test(
     # b is non-decreasing, so {1 + n_ge <= J} = {pv <= b_J}; integer comparison, no rounding
     reject = j <= J
     tau = float(b[J - 1]) if J > 0 else 0.0
-    dtype = s.dtype if s.is_floating_point() else torch.float64
+    # the dtype in which _count_ge compared the scores; casting the radius down to a
+    # narrower test dtype could round it onto a rejected score and break reject == (s > r)
+    dtype = torch.promote_types(s_cal.dtype, s.dtype)
+    if not dtype.is_floating_point:
+        dtype = torch.float64
+    s = s.to(dtype)
     if J == 0:
         radius = torch.full((), math.inf, dtype=dtype, device=s.device)
     elif J > n:
