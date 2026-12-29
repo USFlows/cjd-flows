@@ -31,7 +31,7 @@ import torch
 from torch import Tensor, nn
 from torch.utils.data import DataLoader, Dataset
 
-from cjd_flows.core import StandardNormal
+from cjd_flows.core import StandardNormal, check_likelihood_fitted, likelihood_is_fitted
 
 ALL_KINDS = ("nll", "latent_norm", "typicality", "hdr")
 DataLike = Union[Tensor, Dataset, DataLoader]
@@ -175,8 +175,17 @@ def anomaly_scores(
     context: Optional[Tensor] = None,
     reference: Optional[TypicalityScorer] = None,
     device: Optional[Union[str, torch.device]] = None,
+    allow_unfitted_likelihood: bool = False,
 ) -> Dict[str, Tensor]:
     """Computes anomaly scores (higher = more anomalous) batch-wise.
+
+    ``nll``, ``typicality`` and ``hdr`` depend on the fitted base density. For
+    a flow whose likelihood was not fitted (e.g. after
+    :func:`cjd_flows.oneclass.fit_minimal_volume`, see
+    :func:`cjd_flows.core.likelihood_is_fitted`) ``kinds=None`` computes only
+    ``latent_norm``, and requesting one of the others raises ``ValueError``
+    unless ``allow_unfitted_likelihood=True`` or the base was refitted with
+    :func:`cjd_flows.oneclass.refit_base`.
 
     Args:
         flow: a :class:`~cjd_flows.core.Flow`.
@@ -189,19 +198,26 @@ def anomaly_scores(
         reference: fitted :class:`TypicalityScorer`, used for ``typicality``
             if the base has no radial norm distribution.
         device: evaluation device (default: the flow's device).
+        allow_unfitted_likelihood: compute ``nll``/``typicality``/``hdr`` also
+            for a flow whose likelihood was not fitted (see above).
 
     Returns:
         ``{kind: (N,) tensor}`` on CPU.
+
+    Raises:
+        ValueError: for unknown or unavailable kinds, or for likelihood-based
+            kinds of a flow whose likelihood was not fitted (see above).
     """
     base = flow.base
     lp_r, cdf_r = _radial_fns(base)
+    fitted = allow_unfitted_likelihood or likelihood_is_fitted(flow)
     available = {"nll", "latent_norm"}
     if lp_r is not None or reference is not None:
         available.add("typicality")
     if cdf_r is not None:
         available.add("hdr")
     if kinds is None:
-        kinds = [k for k in ALL_KINDS if k in available]
+        kinds = [k for k in ALL_KINDS if k in available and (fitted or k == "latent_norm")]
     else:
         kinds = list(kinds)
         for k in kinds:
@@ -212,6 +228,8 @@ def anomaly_scores(
                     f"score {k!r} is not available: the base has no radial norm distribution"
                     + (" and no TypicalityScorer reference was given" if k == "typicality" else "")
                 )
+        if any(k != "latent_norm" for k in kinds):
+            check_likelihood_fitted(flow, f"anomaly_scores(kinds={tuple(kinds)})", allow_unfitted_likelihood)
 
     def fn(f, xb):
         out: Dict[str, Tensor] = {}
@@ -324,7 +342,10 @@ def one_class_protocol(
     For every class ``c``: ``train, test_in, test_out = get_data(c)``, a fresh
     flow ``make_flow(c)`` is trained with ``train_fn(flow, train, **fit_kwargs)``
     (default :func:`cjd_flows.train.fit`) and scored on ``test_in`` (normal)
-    and ``test_out`` (anomalous).
+    and ``test_out`` (anomalous). With
+    ``train_fn=cjd_flows.oneclass.fit_minimal_volume`` use
+    ``kinds=("latent_norm",)`` (or ``None``): likelihood-based kinds raise
+    ``ValueError`` for such flows, see :func:`anomaly_scores`.
 
     Returns:
         ``{c: {kind: {"auroc", "aupr", "fpr@95"}}}``.

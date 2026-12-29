@@ -4,7 +4,9 @@
 cosine decay, gradient clipping, EMA weights, validation with early stopping,
 non-finite step protection, optional AMP / ``torch.compile``, MAP priors and
 noise augmentation (SoftFlow-style "soft training", fixed Gaussian noise as in
-TarFlow, or a decaying noise curriculum).
+TarFlow, or a decaying noise curriculum). A custom objective can replace the
+likelihood through ``fit(..., loss_fn=...)`` (used by
+:func:`cjd_flows.oneclass.fit_minimal_volume`).
 
 Losses are reported as mean negative log-likelihood in **nats per sample**;
 use :meth:`TrainResult.bits_per_dim` or :func:`nats_to_bits_per_dim` to
@@ -25,18 +27,27 @@ import torch
 from torch import Tensor, nn
 from torch.utils.data import DataLoader, Dataset, TensorDataset
 
+from cjd_flows.core import OBJECTIVE_MLE, check_likelihood_fitted
+
 logger = logging.getLogger("cjd_flows.train")
 
 DataLike = Union[Tensor, Dataset, DataLoader]
 
 
 # ---------------------------------------------------------------------- EMA
+LossFn = Callable[[nn.Module, Tensor, Optional[Tensor]], Tensor]
+
+
 @torch.no_grad()
-def _data_init(flow: nn.Module, batches, device, dtype, batch_context: bool) -> None:
+def _data_init(
+    flow: nn.Module, batches, device, dtype, batch_context: bool, loss_fn: Optional[LossFn] = None
+) -> None:
     """Runs data-dependent initialization (:class:`Shift`, :class:`ActNorm`) on the first batch.
 
     Done before the optimizer and the EMA are created, so that the EMA starts
-    from the initialized parameters instead of averaging them in.
+    from the initialized parameters instead of averaging them in. With a
+    custom ``loss_fn`` the forward pass is that of the loss (which need not
+    evaluate ``log_prob``).
     """
     pending = [m for m in flow.modules() if hasattr(m, "data_init") and not bool(getattr(m, "initialized", True))]
     if not pending:
@@ -46,7 +57,9 @@ def _data_init(flow: nn.Module, batches, device, dtype, batch_context: bool) -> 
     flow.train()
     if ctx is not None and ctx.shape[1] != int(getattr(flow, "context_dim", 0) or 0):
         ctx = None  # e.g. soft training appends a noise column later; use the default context
-    if ctx is not None:
+    if loss_fn is not None:
+        loss_fn(flow, x, ctx)
+    elif ctx is not None:
         flow.log_prob(x, ctx)
     else:
         flow.log_prob(x)
@@ -227,8 +240,14 @@ class TrainResult:
 
     Attributes:
         train_losses: mean training NLL (nats/sample) per epoch (on the noisy
-            data if noise augmentation is used; without the prior term).
-        val_losses: mean validation NLL per evaluation (clean data).
+            data if noise augmentation is used; without the prior term). With
+            a custom ``loss_fn`` the mean of its values instead.
+        val_losses: mean validation NLL per evaluation (clean data), or the
+            mean ``loss_fn`` value over the validation batches.
+        objective: ``"mle"`` for the default objective, ``"custom"`` for a
+            ``loss_fn`` (wrappers such as
+            :func:`cjd_flows.oneclass.fit_minimal_volume` set their own name).
+            :meth:`bits_per_dim` is only defined for ``"mle"``.
         best_val_loss, best_epoch: best validation loss and its epoch (1-based).
         best_state: ``state_dict`` (on CPU) of the best weights (EMA weights if
             EMA is enabled), or ``None`` without validation data.
@@ -255,6 +274,7 @@ class TrainResult:
     aborted: bool = False
     restored: str = "last"
     step_losses: List[Tuple[int, float]] = field(default_factory=list)
+    objective: str = "mle"
 
     def bits_per_dim(
         self, dim: int, preprocessing_log_det: Optional[float] = None, which: str = "val", n_bins: int = 256
@@ -264,7 +284,16 @@ class TrainResult:
         ``preprocessing_log_det`` is ``log|det ∂y/∂x̃|`` from the raw (dequantized)
         data ``x̃ ∈ [0, n_bins)^D`` to model space ``y``; ``None`` assumes
         ``y = x̃ / n_bins``. See :func:`cjd_flows.data.bits_per_dim`.
+
+        Raises:
+            ValueError: if the losses are not negative log-likelihoods
+                (``objective != "mle"``).
         """
+        if self.objective != "mle":
+            raise ValueError(
+                f"the recorded losses are values of the {self.objective!r} objective, not negative "
+                "log-likelihoods; they cannot be converted to bits/dim"
+            )
         losses = self.val_losses if which == "val" else self.train_losses
         return [nats_to_bits_per_dim(v, dim, preprocessing_log_det, n_bins) for v in losses]
 
@@ -464,6 +493,7 @@ def evaluate_nll(
     batch_context: bool = False,
     amp: Union[bool, str] = False,
     pad_context: int = 0,
+    allow_unfitted_likelihood: bool = False,
 ) -> float:
     """Mean negative log-likelihood (nats per sample) of ``flow`` on ``data``.
 
@@ -472,7 +502,18 @@ def evaluate_nll(
             the batches (``batch_context=True``). Soft-trained conditional
             flows use one extra column for the noise level, which is ``0``
             for clean data.
+        allow_unfitted_likelihood: evaluate also a flow whose likelihood was
+            not fitted (see below).
+
+    Raises:
+        ValueError: if the flow was trained with an objective other than
+            maximum likelihood (e.g. :func:`cjd_flows.oneclass.fit_minimal_volume`)
+            and its base was not refitted with
+            :func:`cjd_flows.oneclass.refit_base`, unless
+            ``allow_unfitted_likelihood=True``. Its absolute NLL is not
+            meaningful.
     """
+    check_likelihood_fitted(flow, "evaluate_nll", allow_unfitted_likelihood)
     device = torch.device(device) if device is not None else _device_of(flow)
     dtype = _dtype_of(flow)
     was_training = flow.training
@@ -491,6 +532,37 @@ def evaluate_nll(
             n += x.shape[0]
     finally:
         flow.train(was_training)
+    return total / max(n, 1)
+
+
+@torch.no_grad()
+def _evaluate_loss_fn(
+    flow: nn.Module,
+    loss_fn: LossFn,
+    data: DataLike,
+    batch_size: int,
+    device: torch.device,
+    batch_context: bool,
+    amp: Union[bool, str],
+    pad_context: int,
+) -> float:
+    """Batch-size-weighted mean of ``loss_fn`` over ``data`` (eval mode, no gradients)."""
+    dtype = _dtype_of(flow)
+    modes = [(m, m.training) for m in flow.modules()]
+    flow.eval()
+    total, n = 0.0, 0
+    try:
+        for batch in _make_batches(data, batch_size, False, 0):
+            x, ctx = _unpack(batch, device, dtype, batch_context)
+            if ctx is not None and pad_context > 0:
+                ctx = torch.cat([ctx, ctx.new_zeros(ctx.shape[0], pad_context)], dim=1)
+            with _autocast(device, amp):
+                loss = loss_fn(flow, x, ctx)
+            total += float(loss.double()) * x.shape[0]
+            n += x.shape[0]
+    finally:
+        for m, mode in modes:
+            m.training = mode
     return total / max(n, 1)
 
 
@@ -537,8 +609,10 @@ def fit(
     verbose: bool = False,
     callback: Optional[Callable[[Dict[str, Any]], Optional[bool]]] = None,
     seed: Optional[int] = None,
+    loss_fn: Optional[LossFn] = None,
+    drop_last: bool = False,
 ) -> TrainResult:
-    """Trains ``flow`` by maximum likelihood (or MAP).
+    """Trains ``flow`` by maximum likelihood (or MAP), or by a custom objective.
 
     Args:
         flow: a :class:`cjd_flows.core.Flow` (anything with ``log_prob(x[, context])``).
@@ -570,6 +644,12 @@ def fit(
             ``"last"`` or ``"ema"``.
         device: training device (default: the flow's device). The flow is moved there.
         num_workers: DataLoader workers for generic datasets.
+        drop_last: drop the last, incomplete training batch of every epoch
+            (tensor and dataset inputs; a ``DataLoader`` keeps its own
+            setting). Useful for batch-level objectives such as
+            :func:`cjd_flows.oneclass.minimal_volume_loss`, whose estimate
+            degrades on small batches. Raises ``ValueError`` if no complete
+            batch remains.
         amp: ``False``, ``"bf16"`` (or ``True``) or ``"fp16"`` autocast.
         compile: wrap the flow with ``torch.compile`` for the training forward pass.
         noise: a :class:`NoiseAugmentation` (soft training / noise augmentation).
@@ -586,10 +666,33 @@ def fit(
             ``train_loss``, ``val_loss``, ``lr``, ``flow``); returning ``True``
             stops training.
         seed: random seed.
+        loss_fn: custom objective ``loss_fn(flow, x, context) -> scalar`` that
+            replaces the per-sample MAP objective (e.g.
+            :func:`cjd_flows.oneclass.minimal_volume_loss`). ``x`` is the
+            (noise-augmented) batch and ``context`` the batch context or
+            ``None``. The value is backpropagated as returned:
+            ``normalize_loss`` is not applied and no prior term is added
+            (``prior_weight`` must be ``None`` or ``0``); ``compile`` is not
+            supported. EMA, gradient clipping, the schedule, early stopping,
+            the non-finite guard and data-dependent initialization work as
+            usual. Validation reports the batch-size-weighted mean of
+            ``loss_fn`` over batches of ``val_batch_size``; the recorded
+            losses are ``loss_fn`` values (``TrainResult.objective ==
+            "custom"``). ``flow.objective`` is not changed; set it if the
+            objective does not fit the likelihood. ``None`` (default):
+            maximum likelihood; this also resets a flow's ``objective`` to
+            ``"mle"`` if it was set to something else.
 
     Returns:
         A :class:`TrainResult`.
     """
+    if loss_fn is not None:
+        if not callable(loss_fn):
+            raise TypeError("loss_fn must be callable (flow, x, context) -> scalar")
+        if compile:
+            raise ValueError("compile=True is not supported with a custom loss_fn")
+        if prior_weight not in (None, 0, 0.0):
+            raise ValueError("prior terms are not added to a custom loss_fn; include them in loss_fn instead")
     if restore not in ("best", "last", "ema"):
         raise ValueError("restore must be 'best', 'last' or 'ema'")
     if restore == "ema" and ema_decay is None:
@@ -612,11 +715,13 @@ def fit(
         if getattr(flow, "default_context", 0.0) not in (0, 0.0):
             warnings.warn("soft training: flow.default_context should be 0 (the clean data distribution)", stacklevel=2)
 
-    batches = _make_batches(train_data, batch_size, True, num_workers)
+    batches = _make_batches(train_data, batch_size, True, num_workers, drop_last=drop_last)
     try:
         steps_per_epoch = len(batches)
     except TypeError:
         steps_per_epoch = None
+    if drop_last and steps_per_epoch == 0:
+        raise ValueError(f"drop_last=True leaves no complete batch of size {batch_size}; use a smaller batch_size")
     if steps_per_epoch is None and max_steps is None:
         raise ValueError("max_steps is required for iterable datasets without len()")
     total_steps = epochs * steps_per_epoch if steps_per_epoch is not None else max_steps
@@ -624,14 +729,17 @@ def fit(
         total_steps = min(total_steps, max_steps)
     n_train = _num_samples(train_data, batches)
 
-    _data_init(flow, batches, device, dtype, batch_context)
+    if loss_fn is None and getattr(flow, "objective", OBJECTIVE_MLE) != OBJECTIVE_MLE:
+        # maximum-likelihood training of the whole flow fits its likelihood again
+        flow.objective = OBJECTIVE_MLE
+    _data_init(flow, batches, device, dtype, batch_context, loss_fn)
     opt = _make_optimizer(flow, optimizer, lr, weight_decay, betas, scale_lr_mult)
     warmup = warmup_steps if warmup_steps is not None else int(round(warmup_frac * total_steps))
     sched = torch.optim.lr_scheduler.LambdaLR(opt, _lr_lambda(warmup, total_steps, schedule, min_lr_ratio))
     scaler = torch.amp.GradScaler(device.type) if amp == "fp16" else None
 
     ema = EMA(flow, ema_decay) if ema_decay is not None else None
-    priors = _prior_modules(flow)
+    priors = _prior_modules(flow) if loss_fn is None else []
     if prior_weight is None:
         prior_weight = 1.0 if priors else 0.0
     use_prior = prior_weight != 0.0 and len(priors) > 0
@@ -643,7 +751,7 @@ def fit(
     # soft training appends the noise level to the batch context; validation is on clean data (σ = 0)
     val_pad = 1 if (noise is not None and noise.uses_context and batch_context) else 0
 
-    res = TrainResult()
+    res = TrainResult(objective="mle" if loss_fn is None else "custom")
     best = math.inf
     bad_epochs = 0
     consecutive_bad = 0
@@ -668,15 +776,22 @@ def fit(
                 raise ValueError(f"context has {ctx.shape[1]} columns but flow.context_dim={context_dim}")
 
             with _autocast(device, amp):
-                lp = model(x, ctx) if ctx is not None else model(x)
-                nll = -lp.float().mean()
-                loss = nll
-                if use_prior:
-                    lpr = sum(m.log_prior() for m in priors)
-                    loss = nll - prior_weight * lpr / n_train
-                if normalize_loss:
-                    # nats per dimension: makes grad_clip independent of the data dimension
-                    loss = loss / x[0].numel()
+                if loss_fn is not None:
+                    loss = loss_fn(flow, x, ctx)
+                    if not isinstance(loss, Tensor) or loss.numel() != 1:
+                        raise ValueError("loss_fn must return a scalar tensor")
+                    loss = loss.float().reshape(())
+                    nll = loss  # the recorded value
+                else:
+                    lp = model(x, ctx) if ctx is not None else model(x)
+                    nll = -lp.float().mean()
+                    loss = nll
+                    if use_prior:
+                        lpr = sum(m.log_prior() for m in priors)
+                        loss = nll - prior_weight * lpr / n_train
+                    if normalize_loss:
+                        # nats per dimension: makes grad_clip independent of the data dimension
+                        loss = loss / x[0].numel()
 
             ok = bool(torch.isfinite(loss))
             unscaled = False
@@ -734,9 +849,12 @@ def fit(
         if val_data is not None:
             ctx_mgr = ema.swap() if ema is not None else contextlib.nullcontext()
             with ctx_mgr:
-                val_loss = evaluate_nll(
-                    flow, val_data, val_bs, device, batch_context=batch_context, amp=amp, pad_context=val_pad
-                )
+                if loss_fn is not None:
+                    val_loss = _evaluate_loss_fn(flow, loss_fn, val_data, val_bs, device, batch_context, amp, val_pad)
+                else:
+                    val_loss = evaluate_nll(
+                        flow, val_data, val_bs, device, batch_context=batch_context, amp=amp, pad_context=val_pad
+                    )
                 if val_loss < best:
                     best = val_loss
                     res.best_val_loss = val_loss
