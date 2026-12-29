@@ -8,6 +8,13 @@ uses [semantic versioning](https://semver.org/).
 
 ### Added
 
+- **`TransformerFlow` builder** (`cjd_flows.models`, also `cjd_flows.TransformerFlow`;
+  registered, so `save`/`load` rebuild it): TarFlow-like flow (Zhai et al. 2024,
+  arXiv:2412.06329) `Patchify` -> `blocks` x `TransformerAutoregressive` with
+  alternating `reverse` -> `Shift` -> `GlobalScale` -> radial base. Token data
+  `(N, D)` skip `Patchify`; no channel mixing (dim 1 indexes tokens). The
+  log-determinant is the single constant of `GlobalScale`. Example in
+  `examples/transformer_flow.py` (noise augmentation via `NoiseAugmentation`).
 - **Certified Lipschitz conditioner** (`LipschitzMLP` and `SandwichLayer` in
   `cjd_flows.conditioners`, Wang and Manchester, ICML 2023,
   arXiv:2301.11526): sandwich layers
