@@ -131,8 +131,9 @@ your own architecture are loaded into a model you construct:
 | `GINCoupling` | 1 | ✗ | Affine coupling with zero-sum, bounded log-scale (Sorrenson et al. 2020) |
 | `ShiftAutoregressive` | 1 | ✓ | MADE shifts: more expressive than coupling; inverse is sequential |
 | `MaskedConvAutoregressive` | 1 | ✓ | PixelCNN-style shift layer (experimental) |
-| `TransformerAutoregressive` | 1 | ✗ | Causal transformer over tokens (TarFlow-style); shift or zero-sum scale + shift; KV-cached inverse |
+| `TransformerAutoregressive` | 1 | ✗ | Causal transformer over tokens (TarFlow-style); shift or zero-sum scale + shift; KV-cached inverse, or parallel GS-Jacobi sampling (`transformer_inverse`) |
 | `LULinear` | free / 1 (`unit_det=True`) | ✓ | One-star (1×1) channel mixing; log-normal prior on the diagonal |
+| `CirculantDiagonalLinear` | free / 1 (`unit_det=True`) | ✓ | Diagonal and circulant factors (CDFlow, Feng and Liao 2025); `O(mC)` parameters, FFT forward/inverse, certified condition-number bound |
 | `HouseholderLinear`, `OrthogonalLinear` (Cayley / exp) | ±1 | ✓ | Isometric mixing, condition number 1 |
 | `ActNorm` | free / 1 (`zero_sum=True`) | ✓ | Data-dependent initialization |
 | `GlobalScale` | `s^D` | ✓ | The single "uniform scaling" parameter |
@@ -149,7 +150,12 @@ optionally use spectral normalization. For `MLP` and ungated `ConvNet`
 conditioners without normalization layers, `lipschitz_upper_bound` gives an
 upper bound `L` on the conditioner's Lipschitz constant (evaluation mode), and
 hence bi-Lipschitz bounds `1 + L` for additive couplings; `MADE` and
-`JetConditioner` are not supported.
+`JetConditioner` are not supported. `LipschitzMLP` (sandwich layers, Wang and
+Manchester, ICML 2023) is `gamma`-Lipschitz by construction for all parameter
+values, so additive couplings built on it are certified `(1 + gamma)`-bi-Lipschitz;
+`to_sequential()` builds an equivalent solve-free stack (piecewise affine
+with ReLU) for verification, and `to_onnx` exports such flows through
+solve-free snapshots.
 
 ### Base distributions (`cjd_flows.radial`)
 
@@ -252,6 +258,20 @@ It works with v1 flows (radial or Gaussian base) and with the 0.9 flows.
   distribution-free coverage guarantee (marginal, or PAC with `delta`), exact
   volume and uniform sampling, plus conformal p-values with a guaranteed
   false-alarm rate (CONTRA, [arXiv:2605.08561](https://arxiv.org/abs/2605.08561)).
+  `conformal_outlier_test` tests many points at once with false-discovery-rate
+  control (Benjamini-Hochberg on marginal or calibration-conditional conformal
+  p-values, Bates et al., Annals of Statistics 2023); its rejection set is the
+  complement of one latent ball. `cjd_flows.conformal_cond` adds
+  context-dependent regions (super-level-set regression,
+  [arXiv:2605.06210](https://arxiv.org/abs/2605.06210)) with exact volume.
+* **One-class training**: `cjd_flows.oneclass.fit_minimal_volume` trains a flow
+  for the minimal-volume region of the OneFlow objective (Maziarka et al., TPAMI
+  2022), whose volume is exact for a constant determinant; `refit_base` refits
+  the base's norm law afterwards if likelihoods are needed.
+* **Latent calibration**: `cjd_flows.radial.latent_ece` measures the latent
+  calibration error, and `recalibrate_flow` replaces the norm law by a
+  `TabulatedNorm` fitted on held-out data without changing the bijection (Dheur
+  and Ben Taieb, NeurIPS 2025).
 
 ## Benchmarks
 
