@@ -44,7 +44,7 @@ See `src/cjd_flows/core.py`:
 | `conformal.py` | Split-conformal prediction regions as pre-images of latent Lp balls (marginal and PAC calibration, conformal p-values, exact log-volume, uniform sampling, residual variant); conformal outlier testing with FDR control (BH/Storey, calibration-conditional p-values, rejection radius; Bates et al. 2023) |
 | `conformal_cond.py` | Context-dependent super-level-set regions (arXiv:2605.06210): `MahalanobisFrontier` (`mu(x)`, lower-triangular `L(x)`), `QuantileNet`, volume-minimizing `fit_super_level_set`, exact `frontier_log_volume`, `SuperLevelSetRegion` (conformal calibration of `G/q`, membership, uniform sampling); vector data only |
 | `oneclass.py` | OneFlow minimal-volume one-class objective (Maziarka et al., TPAMI 2022): Bernstein quantile of latent norms, exact region log-volume, `minimal_volume_loss`, `fit_minimal_volume` (a wrapper around `fit(loss_fn=...)`), `refit_base` (ML refit of the radial base with `f` frozen) |
-| `evaluation.py` | `RadialFlowEvaluator`: latent norm-distribution and radiality diagnostics (KS, Wasserstein, PP/QQ/KDE, sign symmetry, simplex uniformity, HSIC) for v1 and 0.9 flows (formerly `explib/eval.py`) |
+| `evaluation.py` | `RadialFlowEvaluator`: latent norm-distribution and radiality diagnostics (KS, Wasserstein, PP/QQ/KDE, sign symmetry, simplex uniformity, HSIC, Rayleigh/Bingham Sobolev tests with effect sizes, spherical symmetry) for v1 and 0.9 flows (formerly `explib/eval.py`) |
 | `io.py` | `save` / `load` with the recorded builder configuration (`register_builder`), weights-only file format |
 | `export.py` | ONNX export wrappers (log_prob / sample / forward / inverse), `to_affine_network` |
 | `models.py` | High-level builders (`USFlow`, presets) |

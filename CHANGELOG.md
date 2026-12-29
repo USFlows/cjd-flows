@@ -8,6 +8,33 @@ uses [semantic versioning](https://semver.org/).
 
 ### Added
 
+- **Sobolev tests of directional uniformity and a spherical-symmetry test**
+  in `RadialFlowEvaluator` (#148). `rayleigh_test` (mean direction,
+  Paindaveine and Verdebout, Bernoulli 2016) and `bingham_test` (anisotropy,
+  Cutting, Paindaveine and Verdebout, EJS 2020) work on the L2 directions of
+  the centred latents in any dimension. They cost `O(nD)` and
+  `O(nD min(n, D))`, computed in float64, with a blocked Gram matrix when
+  `D > n`. The p-value methods are `"pearson3"` (exact null mean, variance and
+  third moment; the default for `p = 2` and `n >= 20`), `"chi2"`, `"normal"`,
+  and `"mc"` (exact Monte Carlo from the base's direction law, the default for
+  `p != 2` and for `n < 20`; for `D = 1` the default Rayleigh p-value is the
+  exact binomial sign test). Monte-Carlo null directions for small `p` are
+  generated in log space, so they stay finite where the Lp-unit coordinates
+  underflow. Observed latents are rescaled per row before their L2 direction
+  and their norm are taken, so tiny or huge finite latents (`1e-200`,
+  `1e200`) do not underflow or overflow; this also makes the existing norm
+  diagnostics of `RadialFlowEvaluator` exact for such latents.
+  `directional_effect_sizes` gives an unbiased squared mean direction and
+  squared coefficient of variation of the directional variances with their
+  exact null standard deviations, the derived `shift` and `anisotropy_cv`
+  (biased upward) with Monte-Carlo null means, and the worst-direction
+  variance factor with a Monte-Carlo null reference.
+  `test_spherical_symmetry` combines a radial KS test of the latent norms with
+  the directional tests (Bonferroni) by Fisher's method (`chi2(4)`, Ebner,
+  García-Portugués and Verdebout, arXiv:2501.10898) and reports the effect
+  sizes; for `D = 1` the default directional part is Rayleigh alone (Bingham
+  is undefined there). Learnable norm laws must be tested on held-out latents.
+  `_simulate_lp_directions` accepts an optional `numpy` generator.
 - **Conformal outlier testing with FDR control** (`cjd_flows.conformal`,
   Bates, Candès, Lei, Romano, Sesia, Annals of Statistics 51(1), 2023,
   arXiv:2104.08279): `bh_reject` (Benjamini-Hochberg, optional Storey
