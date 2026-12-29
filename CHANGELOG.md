@@ -35,6 +35,27 @@ uses [semantic versioning](https://semver.org/).
   sizes; for `D = 1` the default directional part is Rayleigh alone (Bingham
   is undefined there). Learnable norm laws must be tested on held-out latents.
   `_simulate_lp_directions` accepts an optional `numpy` generator.
+- **Conformal outlier testing with FDR control** (`cjd_flows.conformal`,
+  Bates, Candès, Lei, Romano, Sesia, Annals of Statistics 51(1), 2023,
+  arXiv:2104.08279): `bh_reject` (Benjamini-Hochberg, optional Storey
+  correction), `ccv_sequence` and `conformal_pvalue_ccv`
+  (calibration-conditional p-values with the generalized Simes or DKWM
+  sequence, valid with probability `1 - delta` over the calibration set), and
+  `conformal_outlier_test` (latent norm scores, marginal or conditional
+  p-values, BH), which returns the rejection mask together with the latent
+  radius `r` such that `reject == (scores > r)`: the rejection set is the
+  complement of one latent ball (scores and radius are returned in the common
+  dtype of calibration and test scores, so this holds for mixed dtypes too).
+  Storey's `lambda` must lie on the grid
+  `K / (n + 1)` required by the paper's Theorem 3 (exactly the float
+  `K / (n + 1)`; other values raise `ValueError`). The BH comparison
+  `p_(k) <= k alpha / m` is decided in exact rational arithmetic (also where
+  `alpha / m` is subnormal or underflows), so p-values
+  that tie with a threshold (the normal case on the conformal grid
+  `j / (n + 1)`) are rejected as BH prescribes. NaN scores raise `ValueError`
+  in the conformal p-value functions, including the existing
+  `conformal_pvalue`; `+inf` ranks above every finite score. New metric
+  `cjd_flows.scores.fdr_power` (false discovery proportion and power).
 - **OneFlow minimal-volume one-class training** (`cjd_flows.oneclass`,
   Maziarka et al., IEEE TPAMI 2022, arXiv:2010.03002): `bernstein_quantile`
   (smooth upper `(1 - alpha)`-quantile of the latent norms, Eq. 3, weights in
@@ -162,6 +183,10 @@ uses [semantic versioning](https://semver.org/).
 
 ### Changed
 
+- `ConformalRegion` no longer slices a shared 1-D context vector `(c,)` into
+  batches as if it had one row per point (wrong or failing scores when the
+  data exceeded `batch_size`); 1-D contexts are read as `Flow._context`
+  reads them.
 - The `legacy` extra requires `pyro-ppl>=1.9.3`, the first release that works
   with torch 2.16, and no longer caps torch below 2.16. Pyro's JIT features
   are unavailable on torch 2.16; the legacy API does not use them.
