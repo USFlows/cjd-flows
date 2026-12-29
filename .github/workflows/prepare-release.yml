@@ -11,8 +11,9 @@
 #   2. release.yml: merging that PR posts a link on it that opens the PR
 #      develop -> main ("Release vX.Y.Z"); merging that one creates a draft
 #      GitHub release with the announcement and the changelog section as notes.
-#   3. The maintainer publishes the draft. That posts the notes in the
-#      Discussions category Announcements (preselected on the draft) and starts
+#   3. The maintainer publishes the draft and ticks "Create a discussion for
+#      this release" (category Announcements), which posts the notes in
+#      Discussions. Publishing starts
 #      publish.yml (PyPI, after approving the `pypi` environment) and Zenodo's
 #      archiving (DOI).
 #
@@ -230,6 +231,11 @@ jobs:
           if git diff --cached --quiet; then echo "::error::the agent made no changes"; exit 1; fi
           git diff --cached --name-only --no-renames -z | python3 -I -c 'import re, sys; bad = [p for p in sys.stdin.buffer.read().decode("utf-8", "surrogateescape").split("\0") if re.match(r"(\.github|\.agent|\.claude)(/|$)|\.mcp\.json$|pyproject\.toml$|uv\.lock$|src/cjd_flows/__init__\.py$|CITATION\.cff$", p)]; print(*bad, sep="\n"); sys.exit(1 if bad else 0)' \
             || { echo "::error::the agent changed files it must not touch (listed above)"; exit 1; }
+          # No symlinks or submodules: release.yml reads the release files with a
+          # write token in its environment (see .github/release_notes.py).
+          if git diff --cached --raw --no-renames | awk '$2 ~ /^(120000|160000)$/ {print $NF; bad=1} END {exit !bad}'; then
+            echo "::error::the patch adds symlinks or submodules (listed above)"; exit 1
+          fi
           git diff --cached --stat
           git diff --cached --binary > "$RUNNER_TEMP/out/agent.patch"
 
@@ -277,6 +283,11 @@ jobs:
           # Check again here: the agent's runner could have altered the first check.
           git diff --cached --name-only --no-renames -z | python3 -I -c 'import re, sys; bad = [p for p in sys.stdin.buffer.read().decode("utf-8", "surrogateescape").split("\0") if re.match(r"(\.github|\.agent|\.claude)(/|$)|\.mcp\.json$|pyproject\.toml$|uv\.lock$|src/cjd_flows/__init__\.py$|CITATION\.cff$", p)]; print(*bad, sep="\n"); sys.exit(1 if bad else 0)' \
             || { echo "::error::the patch changes files the agent must not touch (listed above)"; exit 1; }
+          # No symlinks or submodules: release.yml reads the release files with a
+          # write token in its environment (see .github/release_notes.py).
+          if git diff --cached --raw --no-renames | awk '$2 ~ /^(120000|160000)$/ {print $NF; bad=1} END {exit !bad}'; then
+            echo "::error::the patch adds symlinks or submodules (listed above)"; exit 1
+          fi
           python3 -I - "$RUNNER_TEMP/out/version.txt" <<'EOF'
           import datetime, os, re, sys
           proposed = open(sys.argv[1]).read().strip()

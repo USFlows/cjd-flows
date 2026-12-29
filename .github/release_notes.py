@@ -9,10 +9,31 @@ file exists, followed by the CHANGELOG.md section of the version under a
 the next "## " heading; the heading itself is left out.
 
 With --title, print only the announcement's title (empty if there is none).
+
+Both files come from a commit the release agent prepared, and release.yml runs
+this script with a write token in its environment: a file is read only if it
+is a regular file inside the checkout and no part of its path is a symlink
+(e.g. not a link to /proc/self/environ).
 """
 import os
 import re
+import stat
 import sys
+
+ROOT = os.path.realpath(os.getcwd())
+
+
+def safe_read(path):
+    """Text of `path` (relative to the checkout), refusing symlinks and paths outside it."""
+    full = os.path.join(ROOT, path)
+    if os.path.realpath(full) != os.path.normpath(full):
+        sys.exit(f"{path}: refusing a path that contains a symlink or leaves the checkout")
+    fd = os.open(full, os.O_RDONLY | os.O_NOFOLLOW)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        sys.exit(f"{path}: not a regular file")
+    with os.fdopen(fd, encoding="utf-8") as f:
+        return f.read()
 
 args = [a for a in sys.argv[1:] if a != "--title"]
 if len(args) != 1:
@@ -23,8 +44,8 @@ if not re.fullmatch(r"\d+\.\d+\.\d+", version):
 
 announcement = f"docs/announcements/v{version}.md"
 title, intro = "", ""
-if os.path.isfile(announcement):
-    lines = open(announcement, encoding="utf-8").read().splitlines()
+if os.path.lexists(os.path.join(ROOT, announcement)):
+    lines = safe_read(announcement).splitlines()
     if lines and lines[0].startswith("# "):
         title, lines = lines[0][2:].strip(), lines[1:]
     intro = "\n".join(lines).strip()
@@ -32,7 +53,7 @@ if "--title" in sys.argv[1:]:
     print(title)
     sys.exit(0)
 
-lines = open("CHANGELOG.md", encoding="utf-8").read().splitlines()
+lines = safe_read("CHANGELOG.md").splitlines()
 start = next((i for i, line in enumerate(lines)
               if re.match(rf"## \[{re.escape(version)}\](\s|$)", line)), None)
 if start is None:

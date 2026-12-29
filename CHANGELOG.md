@@ -14,7 +14,7 @@ uses [semantic versioning](https://semver.org/).
   README and docs and write an announcement; fixed steps set the version and
   push `release/vX.Y.Z`. `release.yml` links the PR `develop` -> `main` once
   the release PR is merged and creates a draft GitHub release from the merge
-  into `main`, linked to the Discussions category Announcements. `publish.yml` now uploads to PyPI when a GitHub release is
+  into `main`. `publish.yml` now uploads to PyPI when a GitHub release is
   published (instead of on tag pushes). The process is described in
   MISSION.md.
 
