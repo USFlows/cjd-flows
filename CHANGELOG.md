@@ -8,6 +8,50 @@ uses [semantic versioning](https://semver.org/).
 
 ### Added
 
+- **OneFlow minimal-volume one-class training** (`cjd_flows.oneclass`,
+  Maziarka et al., IEEE TPAMI 2022, arXiv:2010.03002): `bernstein_quantile`
+  (smooth upper `(1 - alpha)`-quantile of the latent norms, Eq. 3, weights in
+  float64 log space), `region_log_volume` (exact
+  `log V_p + D log r - log|det J_f|`, Observation 1),
+  `minimal_volume_loss` and `fit_minimal_volume` (a thin wrapper around
+  `fit`; freezes the trailing `GlobalScale` layers when the centre is zero,
+  the only case in which the loss is scale invariant),
+  and `refit_base` (maximum-likelihood refit of the radial base's norm law,
+  optionally its centre, with `f` frozen; raises `ValueError` and leaves the
+  flow unlabelled if no state has a finite NLL). Calibrate the region afterwards
+  with `ConformalRegion`.
+- `fit(..., loss_fn=...)`: a custom objective `(flow, x, context) -> scalar`
+  replaces the likelihood, keeping EMA, clipping, schedule, early stopping and
+  the non-finite guard; `TrainResult.objective` records it and
+  `TrainResult.bits_per_dim` refuses non-likelihood losses. The default
+  behaviour is unchanged, except that maximum-likelihood training resets a
+  flow's `objective` to `"mle"` once the restored weights contain at least
+  one successful update.
+- `Flow.objective` (`"mle"`, `"minimal_volume"`,
+  `"minimal_volume+refit_base"`), persisted by `io.save`/`io.load` (files
+  without it load as `"mle"`) and reported by `io.load_metadata`. For a flow
+  whose likelihood was not fitted, `Flow.log_prob` emits the new
+  `LikelihoodNotFittedWarning` once per instance, and `evaluate_nll` and
+  `recalibration_report` raise `ValueError` unless
+  `allow_unfitted_likelihood=True` is passed or `refit_base` was applied.
+  For such flows `scores.anomaly_scores` computes only `latent_norm` by
+  default and raises for the base-dependent `nll`, `typicality` and `hdr`
+  (same override); `Flow.latent_log_prob` and `export_module(mode="log_prob")`
+  warn like `log_prob`. `recalibrate_flow` keeps the objective of the
+  original flow.
+- `scores.anomaly_scores(..., p=None, center=None)`: geometry of the
+  `latent_norm` score, e.g. the `p`/`center` passed to `fit_minimal_volume`;
+  `one_class_protocol` takes them from `fit_kwargs`.
+- `fit(..., drop_last=False)`: optionally drop the incomplete last training
+  batch. `fit_minimal_volume` enables it when the data has at least
+  `batch_size` points and warns if any training batch has `n * alpha < 1`
+  (for a `DataLoader`, batch sizes follow the length of its sampler).
+- `fit`: a non-finite validation loss (now also `-inf`, e.g. a degenerate
+  minimal-volume region) is never taken as the best state for
+  `restore="best"` or as an improvement for early stopping.
+- `TrainResult.restored_steps`: the number of successful optimizer steps
+  contained in the weights the flow holds after `fit`.
+
 - **Circulant-diagonal channel mixing** (`CirculantDiagonalLinear` in
   `cjd_flows.bijections.linear`, CDFlow, Feng and Liao, NeurIPS 2025,
   arXiv:2510.25323): `W = D_1 C_2 D_3 ... D_{2m-1}` with `m` diagonal and

@@ -95,3 +95,28 @@ models the residuals $y - g(x)$ (ResCONTRA); then `x_cal` / `x` are the
 predictor inputs. In both cases coverage is marginal over the context. Flow
 and predictor are evaluated in eval mode, so BatchNorm or dropout do not
 change the scores.
+
+## Training for a small region: OneFlow
+
+Maximum likelihood fits the whole density. If only the region matters, the
+OneFlow objective (Maziarka et al., TPAMI 2022) trains the flow so that the
+region containing a fraction $1-\alpha$ of the training data has minimal
+volume. With a constant determinant that volume is exact, so the loss is
+exact as well. Calibrate the radius afterwards on held-out data to get the
+coverage guarantee:
+
+```python
+from cjd_flows.oneclass import fit_minimal_volume, refit_base
+
+one = USFlow((2,), blocks=4, hidden=(64,), base="gg")
+x_val = make_toy("eight_gaussians", 2_000, seed=3)
+fit_minimal_volume(one, x_train, x_val, alpha=0.05, epochs=50)   # sets one.objective = "minimal_volume"
+region = ConformalRegion(one, alpha=0.05).fit(x_cal)
+print(region.log_volume().item(), empirical_coverage(region, x_test))
+```
+
+The density of such a flow is still valid, but its absolute values were not
+fitted: `one.log_prob` warns once (`LikelihoodNotFittedWarning`), and
+`evaluate_nll` refuses to run. `refit_base(one, x_heldout)` (held-out data; the refit does not change $f$, so the conformal region stays valid) fits the base's
+norm distribution with `f` frozen; after that, NLL reports are allowed
+(objective `"minimal_volume+refit_base"`).
