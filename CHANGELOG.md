@@ -6,17 +6,7 @@ uses [semantic versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [1.2.0] - 2026-12-29
-
-This release extends the statistical tooling on the latent space: an anomaly
-score that does not saturate in high dimension, conformal outlier testing with
-false-discovery-rate control, minimal-volume one-class training, latent
-recalibration, context-dependent regions and new tests of directional
-uniformity. On the modelling side it adds a TarFlow-like `TransformerFlow`
-with parallel sampling, circulant-diagonal channel mixing and a conditioner
-with a certified Lipschitz bound. Existing code keeps working unchanged.
-
-### Added
+### Changed
 
 - **Review checklist, second round of lessons** from the reviews of #151 to
   #160 (`.github/agent/review-checklist.md`): complements and lower tails,
@@ -31,6 +21,18 @@ with a certified Lipschitz bound. Existing code keeps working unchanged.
   approaches and rates findings outside the supported range as low.
   MISSION.md explains the supported range and the `edge-case` label as the
   point to stop review rounds.
+
+## [1.2.0] - 2026-12-29
+
+This release extends the statistical tooling on the latent space: an anomaly
+score that does not saturate in high dimension, conformal outlier testing with
+false-discovery-rate control, minimal-volume one-class training, latent
+recalibration, context-dependent regions and new tests of directional
+uniformity. On the modelling side it adds a TarFlow-like `TransformerFlow`
+with parallel sampling, circulant-diagonal channel mixing and a conditioner
+with a certified Lipschitz bound. Existing code keeps working unchanged.
+
+### Added
 
 - **`hdr_tail` anomaly score and `NormDistribution.log_sf`** (#107):
   `anomaly_scores(..., kinds=("hdr_tail",))` returns
