@@ -102,9 +102,11 @@ def _prepare_context(context: Optional[Tensor], context_dim: int, batch: int, re
     if context is None:
         return ref.new_zeros(batch, context_dim)
     context = context.to(device=ref.device, dtype=ref.dtype)
-    if context.numel() == context_dim:
-        return context.reshape(1, context_dim).expand(batch, context_dim)
-    return context.reshape(batch, context_dim)
+    # One code path for shared ``(c,)`` / ``(1, c)`` and batched ``(B, c)`` context:
+    # infer the leading size and broadcast. A Python branch on ``numel()`` would be
+    # frozen by tracing exporters (a batch-1 example would bake in ``reshape(1, c)``
+    # and break a later dynamic batch with ``(B, c)`` context).
+    return context.reshape(-1, context_dim).expand(batch, context_dim)
 
 
 class _ZeroGain(nn.Module):
@@ -615,7 +617,12 @@ class LipschitzMLP(nn.Module):
         :class:`FrozenLipschitzMLP` wraps :meth:`to_sequential` (plain
         ``nn.Linear`` / activation layers), handles context and shapes like
         this module and computes the same function. It is a detached snapshot:
-        later changes of the parameters are not reflected.
+        later changes of the parameters are not reflected, and its own
+        parameters do not require gradients.
+
+        Raises:
+            ValueError: if the merged weights are not finite (see
+                :meth:`to_sequential`).
         """
         return FrozenLipschitzMLP(self)
 
@@ -666,27 +673,57 @@ class LipschitzMLP(nn.Module):
         (``(B, in_features + context_dim)``) and returns the flattened output
         ``(B, out_features)``; it is piecewise affine with ReLU / LeakyReLU and
         can be passed to linear-layer merging, MILP/SMT encoders or ONNX.
+        Its parameters have ``requires_grad=False``: the snapshot is not meant
+        to be trained (training it would void the certificate of
+        :meth:`freeze`).
+
+        The factors ``Psi_k^{-1}`` and ``Psi_{k-1}`` of a merged weight are
+        combined as ``exp(d_{k-1} - d_k)``, so no intermediate overflows when
+        the merged weight itself is representable.
 
         Returns:
             An ``nn.Sequential`` of ``nn.Linear`` and activation modules.
+
+        Raises:
+            ValueError: if a merged weight is not finite in the dtype of the
+                parameters (e.g. ``d_{k-1} - d_k`` above about 88 in float32),
+                although the unmerged network may still evaluate finitely.
         """
+        s2 = math.sqrt(2.0)
         mods = []
-        carry: Optional[Tensor] = None  # pending linear map from the previous layer's A^T Psi part
-        scale = math.sqrt(self.gamma)
+        linears = []
+        prev = None  # (A, d) of the previous sandwich layer
         for layer in self.layers:
-            W_in, b, W_out = layer.weights()
-            W = W_in * scale if carry is None else W_in @ carry
+            A, B = _cayley(layer.X, layer.Y)
+            if prev is None:  # W_0 = sqrt(2 gamma) Psi_0^{-1} B_0
+                W = (s2 * math.sqrt(self.gamma)) * torch.exp(-layer.d)[:, None] * B
+            else:  # W_k = 2 Psi_k^{-1} B_k A_{k-1}^T Psi_{k-1}
+                A_prev, d_prev = prev
+                W = 2.0 * (B @ A_prev.T) * torch.exp(d_prev[None, :] - layer.d[:, None])
             lin = nn.Linear(W.shape[1], W.shape[0], dtype=W.dtype, device=W.device)
             lin.weight.copy_(W)
-            lin.bias.copy_(b)
+            lin.bias.copy_(layer.b)
+            linears.append(lin)
             mods += [lin, layer.act]
-            carry = W_out
-        W = self._output_weight() @ carry
+            prev = (A, layer.d)
+        # W_L = g sqrt(2 gamma) B_L A_{L-1}^T Psi_{L-1}
+        A_prev, d_prev = prev
+        W = (s2 * self._output_weight()) @ A_prev.T * torch.exp(d_prev)[None, :]
         lin = nn.Linear(W.shape[1], W.shape[0], dtype=W.dtype, device=W.device)
         lin.weight.copy_(W)
         lin.bias.copy_(self.out_bias)
+        linears.append(lin)
         mods.append(lin)
-        return nn.Sequential(*mods)
+        for i, lin in enumerate(linears):
+            if not (torch.isfinite(lin.weight).all() and torch.isfinite(lin.bias).all()):
+                raise ValueError(
+                    f"merged weights of linear layer {i} are not finite in {lin.weight.dtype} "
+                    "(the scales exp(d) of consecutive sandwich layers differ too much); "
+                    "convert the module to float64 before to_sequential() / freeze() / export"
+                )
+        seq = nn.Sequential(*mods)
+        seq.requires_grad_(False)
+        return seq
 
 
 class FrozenLipschitzMLP(nn.Module):
@@ -696,7 +733,10 @@ class FrozenLipschitzMLP(nn.Module):
     flattened joint input ``[x, context]``, with the same context handling and
     output shape as the original. Only standard ops (``Linear``, activation,
     ``cat``, ``reshape``), so it can be exported to ONNX. The certified bound
-    of the original is kept for :func:`lipschitz_upper_bound`.
+    of the original is kept for :func:`lipschitz_upper_bound`; it is stored
+    in the state_dict (buffer ``bound_``, float64) together with the weights,
+    which have ``requires_grad=False`` (training the snapshot would void the
+    bound).
     """
 
     def __init__(self, net: LipschitzMLP):
@@ -705,9 +745,39 @@ class FrozenLipschitzMLP(nn.Module):
         self.in_features, self.out_features = net.in_features, net.out_features
         self.context_dim = net.context_dim
         self.piecewise_affine = net.piecewise_affine
-        self._bound = net._lipschitz_upper_bound()
         self.net = net.to_sequential()
+        self.register_buffer(
+            "bound_", torch.tensor(net._lipschitz_upper_bound(), dtype=torch.float64, device=net.out_bias.device)
+        )
         self.train(net.training)
+        self.register_load_state_dict_pre_hook(FrozenLipschitzMLP._check_loaded_bound)
+
+    @staticmethod
+    def _check_loaded_bound(
+        module, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        """Rejects a loaded ``bound_`` that is not finite or outside ``[0, gamma_max]``.
+
+        A certified bound is ``gamma * |gain|`` with ``|gain| <= 1``. Only the range
+        is checked: whether the loaded weights satisfy the loaded bound cannot be
+        verified exactly, so the checkpoint must come from :meth:`LipschitzMLP.freeze`.
+        """
+        value = state_dict.get(prefix + "bound_")
+        if value is None:
+            return  # reported as a missing key by strict loading
+        if not isinstance(value, Tensor) or value.numel() != 1:
+            raise ValueError(f"{prefix}bound_ must be a scalar tensor")
+        bound = float(value)
+        hi = _GAMMA_RANGE[1]
+        if not (math.isfinite(bound) and 0.0 <= bound <= hi):
+            raise ValueError(f"{prefix}bound_ must be finite and in [0, {hi:g}], got {bound}")
+
+    def _apply(self, fn, recurse=True):
+        # bound_ follows the device but stays float64 under .float() / .half().
+        bound = self._buffers["bound_"]
+        super()._apply(fn, recurse)
+        self._buffers["bound_"] = bound.to(device=self.net[0].weight.device)
+        return self
 
     def forward(self, x: Tensor, context: Optional[Tensor] = None) -> Tensor:
         B = x.shape[0]
@@ -718,7 +788,7 @@ class FrozenLipschitzMLP(nn.Module):
         return self.net(h).reshape(B, *self.out_shape)
 
     def _lipschitz_upper_bound(self) -> float:
-        return self._bound
+        return float(self.bound_)
 
 
 def freeze_conditioners(module: nn.Module) -> nn.Module:
@@ -733,16 +803,23 @@ def freeze_conditioners(module: nn.Module) -> nn.Module:
     Returns:
         ``module`` itself if it contains no :class:`LipschitzMLP`; otherwise a
         deep copy in which each one is replaced (``module`` is not modified).
+        A conditioner shared by several submodules is replaced under every
+        alias by one common snapshot.
     """
     if isinstance(module, LipschitzMLP):
         return module.freeze()
     if not any(isinstance(m, LipschitzMLP) for m in module.modules()):
         return module
     module = copy.deepcopy(module)
-    targets = [(name, m) for name, m in module.named_modules() if isinstance(m, LipschitzMLP)]
+    # remove_duplicate=False: a conditioner shared by several couplings appears under
+    # every alias path; each path gets the same snapshot, so sharing is preserved.
+    targets = [(name, m) for name, m in module.named_modules(remove_duplicate=False) if isinstance(m, LipschitzMLP)]
+    frozen = {}
     for name, m in targets:
+        if id(m) not in frozen:
+            frozen[id(m)] = m.freeze()
         parent_name, _, child = name.rpartition(".")
-        setattr(module.get_submodule(parent_name), child, m.freeze())
+        setattr(module.get_submodule(parent_name), child, frozen[id(m)])
     return module
 
 

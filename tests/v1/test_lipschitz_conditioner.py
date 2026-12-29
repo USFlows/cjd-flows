@@ -2,6 +2,7 @@
 
 import importlib.util
 import math
+import warnings
 
 import pytest
 import torch
@@ -341,6 +342,165 @@ def test_to_onnx_flow_with_sandwich_conditioners(tmp_path):
     for mode in ("log_prob", "inverse"):
         path = to_onnx(flow, tmp_path / f"{mode}.onnx", mode=mode)
         verify_onnx(flow, path, x)
+
+
+@pytest.mark.skipif(importlib.util.find_spec("onnx") is None, reason="onnx not installed")
+def test_to_onnx_conditional_flow_dynamic_batch(tmp_path):
+    """Review PR #151 #3: a graph traced with batch 1 runs with a larger batch and (B, c) context."""
+    pytest.importorskip("onnxruntime")
+    from cjd_flows.export import to_onnx, verify_onnx
+
+    flow = Flow(Chain(*_flow_parts(ctx=2)), StandardNormal((6,)), context_dim=2).eval()
+    x, c = torch.randn(9, 6), torch.randn(9, 2)
+    for mode in ("log_prob", "inverse"):
+        path = to_onnx(flow, tmp_path / f"{mode}.onnx", mode=mode, batch_size=1)
+        verify_onnx(flow, path, x, context=c)
+
+
+def _shared_context(c, B):
+    from cjd_flows.conditioners import _prepare_context
+
+    return _prepare_context(c, 2, B, torch.zeros(B, 1, dtype=DT))
+
+
+def test_prepare_context_traced_with_batch_one():
+    """Review PR #151 #3: tracing with a batch-1 context must not bake in ``reshape(1, c)``."""
+    torch.manual_seed(0)
+    net = set_gain(perturb(LipschitzMLP(3, 2, hidden=(5,), context_dim=2).to(DT)), 1.0)
+    frozen = net.freeze().eval()
+    # the TorchScript tracer behind the legacy ONNX exporter (public name removed in newer torch)
+    trace = getattr(torch.jit, "trace", None) or getattr(getattr(torch.jit, "_trace", None), "trace", None)
+    if trace is None:
+        pytest.skip("no TorchScript tracer in this torch version")
+    for module in (net, frozen):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            traced = trace(module, (torch.randn(1, 3, dtype=DT), torch.randn(1, 2, dtype=DT)), check_trace=False)
+        x, c =torch.randn(6, 3, dtype=DT), torch.randn(6, 2, dtype=DT)
+        with torch.no_grad():
+            torch.testing.assert_close(traced(x, c), net(x, c))
+    # the three context layouts still broadcast (and wrong batch sizes still fail)
+    c = torch.randn(2, dtype=DT)
+    full = c.expand(4, 2)
+    for ctx in (c, c[None], full):
+        torch.testing.assert_close(_shared_context(ctx, 4), full)
+    with pytest.raises(RuntimeError):
+        _shared_context(torch.randn(3, 2, dtype=DT), 4)
+
+
+def _two_scalar_layers(d0, d1):
+    """Two scalar hidden layers, zero biases, scales exp(d0), exp(d1) (float32)."""
+    net = LipschitzMLP(1, 1, hidden=(1, 1), gamma=1.0)
+    with torch.no_grad():
+        for layer, d in zip(net.layers, (d0, d1)):
+            layer.X.zero_()
+            layer.Y.fill_(-0.5)
+            layer.d.fill_(d)
+            layer.b.zero_()
+        net.out_gain.theta.fill_(1.0)
+    return net
+
+
+def test_to_sequential_rejects_non_finite_merge():
+    """Review PR #151 #1: a merged weight exp(d0 - d1) = exp(100) overflows float32 -> ValueError."""
+    net = _two_scalar_layers(50.0, -50.0)
+    x = torch.tensor([[0.3], [-0.2], [1.0]])
+    with torch.no_grad():
+        assert torch.isfinite(net(x)).all()  # the live network is fine
+    with pytest.raises(ValueError, match="not finite"):
+        net.to_sequential()
+    with pytest.raises(ValueError, match="not finite"):
+        net.freeze()
+    with pytest.raises(ValueError, match="not finite"):
+        freeze_conditioners(SplitAdditiveCoupling((2,), lambda a, b: _two_scalar_layers(50.0, -50.0), split="channel"))
+    # in float64 the same parameters merge finitely and reproduce the network
+    net64 = net.double()
+    with torch.no_grad():
+        torch.testing.assert_close(net64.to_sequential()(x.double()), net64(x.double()))
+
+
+def test_to_sequential_merges_scales_in_log_space():
+    """Equal large scales cancel in the merge (exp(d0 - d1) = 1), the result matches the network."""
+    net = _two_scalar_layers(40.0, 40.0)
+    x = torch.tensor([[0.3], [-0.2], [1.0]])
+    seq = net.to_sequential()
+    assert all(torch.isfinite(p).all() for p in seq.parameters())
+    with torch.no_grad():
+        torch.testing.assert_close(seq(x), net(x), rtol=1e-5, atol=1e-6)
+
+
+def test_frozen_snapshot_not_trainable():
+    """Review PR #151 #2: the frozen snapshot has no trainable parameters, so its bound cannot be voided."""
+    torch.manual_seed(0)
+    net = set_gain(perturb(LipschitzMLP(3, 3, hidden=(4, 4), gamma=2.0)), 1.0)
+    frozen = net.freeze()
+    assert all(not p.requires_grad for p in frozen.parameters())
+    assert all(not p.requires_grad for p in net.to_sequential().parameters())
+    assert all(p.requires_grad for p in net.parameters())  # the original stays trainable
+    before = [p.clone() for p in frozen.parameters()]
+    x = torch.randn(8, 3, requires_grad=True)
+    frozen(x).pow(2).sum().backward()  # input gradients still work
+    assert x.grad is not None
+    opt = torch.optim.SGD(frozen.parameters(), lr=10.0)
+    opt.step()
+    for p, q in zip(frozen.parameters(), before):
+        assert torch.equal(p, q)
+
+
+def test_frozen_bound_in_state_dict():
+    """Review PR #151 #4: the certified bound of a frozen snapshot survives save/load."""
+    torch.manual_seed(0)
+    trained = set_gain(perturb(LipschitzMLP(3, 3, hidden=(4,), gamma=3.0)), 1.0).freeze()
+    fresh = LipschitzMLP(3, 3, hidden=(4,), gamma=0.5).freeze()  # gain 0: bound 0
+    assert lipschitz_upper_bound(fresh) == 0.0
+    assert "bound_" in trained.state_dict()
+    fresh.load_state_dict(trained.state_dict())
+    assert lipschitz_upper_bound(fresh) == lipschitz_upper_bound(trained) > 0
+    x = torch.randn(5, 3)
+    torch.testing.assert_close(fresh(x), trained(x))
+    # the bound stays float64 under dtype conversion
+    h = trained.half().float()
+    assert h.bound_.dtype == DT and lipschitz_upper_bound(h) == lipschitz_upper_bound(trained)
+
+
+@pytest.mark.parametrize("bad", [math.nan, -5.0, math.inf, 1e9, -1e-12])
+def test_frozen_bound_load_rejects_invalid(bad):
+    """Internal review #1: a corrupted ``bound_`` in a checkpoint raises instead of loading."""
+    torch.manual_seed(0)
+    trained = set_gain(perturb(LipschitzMLP(3, 3, hidden=(4,), gamma=3.0)), 1.0).freeze()
+    target = LipschitzMLP(3, 3, hidden=(4,), gamma=0.5).freeze()
+    sd = trained.state_dict()
+    sd["bound_"] = torch.tensor(bad, dtype=DT)
+    with pytest.raises(ValueError, match="bound_"):
+        target.load_state_dict(sd)
+    assert lipschitz_upper_bound(target) == 0.0  # the target keeps its own bound
+    sd["bound_"] = torch.ones(2, dtype=DT)
+    with pytest.raises(ValueError, match="scalar"):
+        target.load_state_dict(sd)
+    # the boundary values are legal
+    for ok in (0.0, _GAMMA_RANGE[1]):
+        sd["bound_"] = torch.tensor(ok, dtype=DT)
+        target.load_state_dict(sd)
+        assert lipschitz_upper_bound(target) == ok
+
+
+def test_freeze_conditioners_shared_instance():
+    """Review PR #151 #5: a conditioner shared by two couplings is frozen under both aliases."""
+    torch.manual_seed(0)
+    shared = set_gain(perturb(LipschitzMLP(3, 3, hidden=(5,), gamma=1.0).to(DT)), 1.0)
+    c1 = SplitAdditiveCoupling((6,), lambda a, b: shared, split="channel", parity=0)
+    c2 = SplitAdditiveCoupling((6,), lambda a, b: shared, split="channel", parity=1)
+    chain = Chain(c1, c2).to(DT)
+    frozen = freeze_conditioners(chain)
+    assert not any(isinstance(m, LipschitzMLP) for m in frozen.modules(remove_duplicate=False))
+    a, b = frozen.bijections[0].conditioner, frozen.bijections[1].conditioner
+    assert isinstance(a, FrozenLipschitzMLP) and a is b  # sharing preserved
+    assert chain.bijections[0].conditioner is shared  # original untouched
+    x = torch.randn(7, 6, dtype=DT)
+    with torch.no_grad():
+        torch.testing.assert_close(frozen(x), chain(x), atol=1e-12, rtol=1e-10)
+        torch.testing.assert_close(frozen.inverse(x), chain.inverse(x), atol=1e-12, rtol=1e-10)
+    assert _solve_ops(frozen, x) == []
 
 
 # ------------------------------------------------------------------ context, dtype, state

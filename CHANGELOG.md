@@ -24,7 +24,13 @@ uses [semantic versioning](https://semver.org/).
   stack (piecewise affine with ReLU) for verification; `freeze()` /
   `freeze_conditioners` give solve-free copies, which `to_onnx` (with
   `freeze_linear=True`, the default) uses so flows with this conditioner
-  can be exported.
+  can be exported. The merged weights combine the layer scales as
+  `exp(d_{k-1} - d_k)`; if they are still not finite in the parameter dtype,
+  `to_sequential()` / `freeze()` raise `ValueError` instead of returning a
+  network with infinite weights. Snapshots have `requires_grad=False`, the
+  frozen copy stores its bound in the state_dict (`bound_`, float64; a loaded
+  value that is not finite or outside `[0, 100]` raises `ValueError`), and a
+  conditioner shared by several couplings is frozen under every alias.
 - **Circulant-diagonal channel mixing** (`CirculantDiagonalLinear` in
   `cjd_flows.bijections.linear`, CDFlow, Feng and Liao, NeurIPS 2025,
   arXiv:2510.25323): `W = D_1 C_2 D_3 ... D_{2m-1}` with `m` diagonal and
@@ -54,6 +60,14 @@ uses [semantic versioning](https://semver.org/).
   `frontier_log_volume` (exact volume) and `SuperLevelSetRegion` (marginal or
   PAC conformal calibration of `G/q`, `contains`, `log_volume(context)`,
   uniform `sample`). Vector data only; no union of regions yet.
+
+### Fixed
+
+- Conditioners with context (`MLP`, `ConvNet`, `LipschitzMLP`, MADE, Jet
+  and the autoregressive layers, via `_prepare_context`) no longer branch in
+  Python on the context size: a graph traced with batch size 1 (the default
+  example of `to_onnx`) now also accepts a larger batch with a `(B, c)`
+  context instead of failing in a fixed `reshape(1, c)`.
 
 ### Security
 
