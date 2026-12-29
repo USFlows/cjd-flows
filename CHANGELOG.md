@@ -8,6 +8,20 @@ uses [semantic versioning](https://semver.org/).
 
 ### Added
 
+- **Review checklist, second round of lessons** from the reviews of #151 to
+  #160 (`.github/agent/review-checklist.md`): complements and lower tails,
+  derivatives of iterative methods, ordering claims on dense grids, Monte
+  Carlo at the range edges, checkpoint shapes, explicit factors, data helpers
+  that follow the module's device, explicit overrides downstream, supported
+  ranges, and a new section "Design and tests" (simplest approach, no
+  process-wide side effects, deterministic tests, valid test references).
+  The implementation agent is asked to take the simplest approach and to
+  justify it in the PR ("Design choice"), and to design for a supported range
+  stated in the task; the internal reviewer reports needlessly complex
+  approaches and rates findings outside the supported range as low.
+  MISSION.md explains the supported range and the `edge-case` label as the
+  point to stop review rounds.
+
 - **`hdr_tail` anomaly score and `NormDistribution.log_sf`** (#107):
   `anomaly_scores(..., kinds=("hdr_tail",))` returns
   `−log(1 − F_R(r)) = −log P(R ≥ r)` in float64, computed directly as an
