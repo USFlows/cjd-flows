@@ -62,6 +62,27 @@ jobs:
         # (tests/cjd_flows/conftest.py).
         run: uv run --no-sync pytest -m "not slow and not gpu" -n auto
 
+  test-extras:
+    # The tests that need scipy/scikit-learn (eval) or onnx/onnxruntime are
+    # skipped in the core jobs; run them here (the agent sandbox installs the
+    # same extras).
+    name: test (eval + onnx extras, python 3.12)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Install (eval + onnx extras, CPU torch)
+        run: |
+          uv venv
+          uv pip install -e ".[eval,onnx]" --group dev
+      - name: Run tests
+        run: uv run --no-sync pytest -m "not slow and not gpu" -n auto
+
   test-legacy:
     name: test (legacy, python 3.12)
     runs-on: ubuntu-latest

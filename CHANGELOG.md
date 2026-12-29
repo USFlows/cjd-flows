@@ -119,6 +119,19 @@ uses [semantic versioning](https://semver.org/).
     rejected in agent patches. Changes the reviewer makes outside its report
     (in the tree or in `.agent/`) are undone. The review collector
     paginates all threads, comments and reviews.
+  - **Re-review of fixes:** if the fix session after the internal review
+    changed files, the reviewer checks the fixes and the code they added
+    (`fix.diff`) once more, and the implementer gets one more fix session
+    for what is still open. On #151 all five Copilot findings were in code
+    the first fix session had added. The host steps between the sessions
+    moved to `.github/agent/review-prepare.sh` and `review-read.sh`.
+  - The agent sandbox installs the `eval` and `onnx` extras, so agents can run
+    the scipy/scikit-learn and ONNX tests (the sandbox self-test checks it).
+- CI: new job `test (eval + onnx extras)`. The tests that need scipy,
+  scikit-learn or onnx were skipped in every CI job before. Running them
+  showed that `test_metrics_match_sklearn` compared against scikit-learn
+  given float32 input (which then computes average precision in float32);
+  it now passes float64.
 
 ## [1.1.0] - 2026-12-18
 
