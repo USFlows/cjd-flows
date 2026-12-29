@@ -99,6 +99,53 @@ def test_fallback_warns_and_is_sequential(grad, method, block_size, max_iter):
     assert torch.equal(x_par, x_seq)
 
 
+@pytest.mark.parametrize("method,block_size,max_iter", [("jacobi", None, 1), ("jacobi", None, 2), ("gauss_seidel", 4, 2)])
+def test_unconverged_early_stop_warns_and_is_sequential(method, block_size, max_iter):
+    # early stopping enabled (default tol, no grad): the iteration runs and does not converge
+    torch.manual_seed(3)
+    layer = _layer(scale=True, amp=0.3)
+    x = torch.randn(4, N, D, dtype=torch.float64)
+    with torch.no_grad():
+        z = layer(x)
+        x_seq = layer.inverse(z)
+        with warnings.catch_warnings(record=True) as rec:
+            warnings.simplefilter("always")
+            x_par = layer.inverse(z, max_iter=max_iter, **_kw(method, block_size))
+    msgs = [str(w.message) for w in rec if issubclass(w.category, RuntimeWarning)]
+    assert len(msgs) == 1 and f"did not converge within max_iter={max_iter}" in msgs[0], msgs
+    assert torch.equal(x_par, x_seq)
+
+
+def test_unconverged_later_gauss_seidel_block_warns_and_is_sequential(monkeypatch):
+    # the first block (z = 0 at the fixed point) converges after one pass, the second does not
+    layer = _fixed_point_layer(True)
+    torch.manual_seed(13)
+    z = torch.cat([torch.zeros(2, 4, D), torch.randn(2, N - 4, D)], dim=1).double()
+    kw = {"method": "gauss_seidel", "block_size": 4, "max_iter": 2, "tol": _FIXED_POINT_TOL}
+    stored, results = [], []
+    block_params, decode_iterative = layer._block_params, layer._decode_iterative
+
+    def spy_block_params(*args, **kwargs):
+        stored.append(kwargs.get("store", args[-1]))
+        return block_params(*args, **kwargs)
+
+    def spy_decode_iterative(*args, **kwargs):
+        results.append(decode_iterative(*args, **kwargs))
+        return results[-1]
+
+    with torch.no_grad():
+        x_seq = layer.inverse(z)
+        monkeypatch.setattr(layer, "_block_params", spy_block_params)
+        monkeypatch.setattr(layer, "_decode_iterative", spy_decode_iterative)
+        with pytest.warns(RuntimeWarning, match="did not converge within max_iter=2") as rec:
+            x_par = layer.inverse(z, **kw)
+    assert not any("without early stopping" in str(w.message) for w in rec)
+    assert results == [None]
+    # one pass on block 1, its keys/values stored, two unconverged passes on block 2
+    assert stored == [False, True, False, False]
+    assert torch.equal(x_par, x_seq)
+
+
 def test_early_convergence_does_not_warn():
     # identity at initialization (zero head): one pass reproduces z exactly
     torch.manual_seed(4)
@@ -177,10 +224,37 @@ def _fixed_point_layer(scale):
     x0 = torch.zeros(1, N, D, dtype=torch.float64)
     with torch.no_grad():
         p0 = layer._params(x0, layer._embed_context(None, 1, x0))
-        assert torch.allclose(p0, p0[:, :1].expand_as(p0), atol=1e-12)  # same for all tokens
+        assert torch.allclose(p0, p0[:, :1].expand_as(p0), atol=1e-10)  # same for all tokens
         layer.head.bias.sub_(p0[0, 0])
-        assert layer._params(x0, layer._embed_context(None, 1, x0)).abs().max() < 1e-12
+        assert layer._params(x0, layer._embed_context(None, 1, x0)).abs().max() < 1e-10  # rounding only
     return layer
+
+
+# ``_fixed_point_layer`` cancels ``params(0)`` only up to a rounding residual (about 1e-12,
+# depending on the machine, BLAS build and thread count), which can exceed the default tol
+# (16 eps): the early-stop counts below use a tol far above the residual (review of #159, CI)
+_FIXED_POINT_TOL = 1e-9
+
+
+def _assert_one_pass_per_block(layer, z0, kw, n_blocks):
+    """Without derivatives the value criterion stops every block after its first pass."""
+    with torch.no_grad():
+        x = layer.inverse(z0, **kw)
+        assert x.abs().max() < _FIXED_POINT_TOL / 10  # the residual, propagated through the tokens
+        assert _count_iterations(layer, lambda: layer.inverse(z0, tol=_FIXED_POINT_TOL, **kw)) == n_blocks
+
+
+def test_fixed_point_early_stop_count_is_robust_to_the_residual():
+    # regression for the CI failure of #159: a residual of params(0) above the default tol
+    # (as left by other BLAS builds) costs the default tol a second pass, not the explicit one
+    layer = _fixed_point_layer(False)
+    with torch.no_grad():
+        layer.head.bias.add_(1e-12)
+    z0 = torch.zeros(1, N, D, dtype=torch.float64)
+    kw = _kw("gauss_seidel", 3)
+    with torch.no_grad():
+        assert _count_iterations(layer, lambda: layer.inverse(z0, **kw)) > 3  # default tol: fragile
+    _assert_one_pass_per_block(layer, z0, kw, 3)
 
 
 @pytest.mark.parametrize("scale", [False, True])
@@ -192,10 +266,7 @@ def test_fixed_point_gradients_match_sequential(scale, method, block_size, tol):
     z0 = torch.zeros(1, N, D, dtype=torch.float64)
     kw = _kw(method, block_size)
     n_blocks = 1 if block_size is None else -(-N // block_size)
-    with torch.no_grad():
-        # without grad the default tol stops every block after its first pass, at the exact value
-        assert _count_iterations(layer, lambda: layer.inverse(z0, **kw)) == n_blocks
-        assert layer.inverse(z0, **kw).abs().max() < 1e-12
+    _assert_one_pass_per_block(layer, z0, kw, n_blocks)
     if tol is not None:
         kw["tol"] = tol
 
@@ -264,8 +335,7 @@ def test_fixed_point_forward_mode_ad_matches_sequential(scale, method, block_siz
         ref, par = jvp(), jvp(**kw)
         # without tangents the value criterion still stops after one pass per block
         n_blocks = 1 if block_size is None else -(-N // block_size)
-        with torch.no_grad():
-            assert _count_iterations(layer, lambda: layer.inverse(z0, **kw)) == n_blocks
+        _assert_one_pass_per_block(layer, z0, kw, n_blocks)
     assert torch.isfinite(ref).all() and ref.abs().max() > 1e-3
     assert torch.allclose(par, ref, atol=1e-10, rtol=0)
 
