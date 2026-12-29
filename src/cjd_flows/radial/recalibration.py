@@ -78,6 +78,9 @@ __all__ = [
 _MASS_FLOOR = 1e-300
 _TABLES = ("log_knots", "masses", "cum", "log_q_end", "log_c", "tilt_", "tail_scale_")
 _SQRT2 = math.sqrt(2.0)
+#: ``log`` of the phantom mass of the tie-breaking surrogate tail of ``TabulatedNorm.log_sf``
+#: without a tail (``e^{-700} ≈ 1e-304``, below ``_MASS_FLOOR``, so it changes no real survival value)
+_SURROGATE_LOG_MASS = -700.0
 
 
 # =========================================================================
@@ -414,8 +417,13 @@ class TabulatedNorm(NormDistribution):
     def cdf(self, r: Tensor) -> Tensor:
         r = _tensor(r, self._ref)
         r64 = self._in(r)
-        s = safe_log(r64)
-        flat = s.reshape(-1)
+        out = self._cdf_s64(safe_log(r64).reshape(-1))
+        # safe_log maps r <= 0 to a tiny positive radius; the CDF there is exactly 0
+        out = torch.where(r64.reshape(-1) > 0, out, torch.zeros_like(out))
+        return out.clamp(0.0, 1.0).reshape(r.shape).to(r.dtype)
+
+    def _cdf_s64(self, flat: Tensor) -> Tensor:
+        """CDF of ``log R`` at a flat float64 ``s`` from the prefix sums (float64, unclamped)."""
         m_knots, kappa = self.n_knots, self._kappa
         j = self._locate(flat)
         jc = j.clamp(max=m_knots - 1)
@@ -431,10 +439,61 @@ class TabulatedNorm(NormDistribution):
             f_up = 1.0 + self._tau * torch.erf((flat - self.log_knots[-1]) / (self.tail_scale * _SQRT2))
         else:
             f_up = torch.ones_like(flat)
-        out = torch.where(j < m_knots, f_seg, f_up) / math.exp(self._log_z)
-        # safe_log maps r <= 0 to a tiny positive radius; the CDF there is exactly 0
-        out = torch.where(r64.reshape(-1) > 0, out, torch.zeros_like(out))
-        return out.clamp(0.0, 1.0).reshape(r.shape).to(r.dtype)
+        return torch.where(j < m_knots, f_seg, f_up) / math.exp(self._log_z)
+
+    def log_sf_log_radius(self, s: Tensor) -> Tensor:
+        """``log P(log R >= s)`` from survival sums of the segment masses (float64).
+
+        Inside segment ``j`` the survival mass is
+        ``Σ_{i > j} m_i + m_j (1 - u) + τ`` (``u`` the fraction of the segment
+        below ``s``, ``τ`` the tail mass), a sum of non-negative terms without
+        ``1 - cdf`` cancellation. Above the last knot it is the Gaussian tail
+        ``τ erfc(z / √2)`` with ``log erfc(z/√2) = log 2 + log_ndtr(-z)``, finite
+        and strictly decreasing for every radius.
+
+        Without a tail (``tail_scale = 0``) the law has no mass beyond the last
+        knot ``r_last``, so the exact value there is ``-inf`` and every radius
+        beyond would tie. Instead a **surrogate tail** is returned, a
+        tie-breaker and not a probability: a phantom mass
+        ``τ0 = e^{-700} ≈ 1e-304`` (below every segment mass of
+        :meth:`from_radii`) decaying like ``(r / r_last)^{-κ}``, i.e.
+        ``log_sf = -700 - κ (log r - log r_last)`` beyond the last knot and
+        ``log(S(r) + τ0)`` inside. The result is finite and strictly decreasing
+        for every finite radius beyond the table, continuous at ``r_last``,
+        and equal to the exact value wherever ``S(r) ≫ 1e-304``.
+
+        Lower tail. Where the CDF is below ``1/2`` the result is ``log1p(-F)``
+        with ``F`` from the prefix sums (:meth:`cdf`), which resolves small
+        CDF values; a survival sum near the total would round to the same
+        value for every ``F ≲ 1e-16``. ``s = +inf`` gives ``-inf``.
+        """
+        s = s.to(device=self._ref.device, dtype=torch.float64)
+        shape, flat = s.shape, s.reshape(-1)
+        m_knots, kappa = self.n_knots, self._kappa
+        m = self.masses
+        after = torch.cat([torch.flip(torch.cumsum(torch.flip(m[1:], [0]), 0), [0]), m.new_zeros(1)])
+        j = self._locate(flat)
+        jc = j.clamp(max=m_knots - 1)
+        prev = (jc - 1).clamp(min=0)
+        s_j, s_p = self.log_knots[jc], self.log_knots[prev]
+        first = jc == 0
+        x = (kappa * (flat - s_j)).clamp(max=0.0)
+        width = torch.where(first, torch.ones_like(s_j), kappa * (s_j - s_p))
+        one_m_u = torch.where(first, -torch.expm1(x), -torch.expm1(x) / -torch.expm1(-width))
+        extra = self._tau if self._tau > 0.0 else math.exp(_SURROGATE_LOG_MASS)
+        # clamp: the survival mass is <= 1 + τ, the clamp only removes rounding (log of 1 + 1e-15)
+        inside = (torch.log(after[jc] + m[jc] * one_m_u + extra) - self._log_z).clamp(max=0.0)
+        if self._tau > 0.0:
+            z = (flat - self.log_knots[-1]) / self.tail_scale
+            upper = math.log(self._tau) + math.log(2.0) + torch.special.log_ndtr(-z) - self._log_z
+        else:
+            upper = _SURROGATE_LOG_MASS - kappa * (flat - self.log_knots[-1])
+        out = torch.where(j < m_knots, inside, upper)
+        cdf = self._cdf_s64(flat)
+        low = cdf < 0.5
+        out = torch.where(low, torch.log1p(-cdf.clamp(0.0, 0.5)), out)
+        out = torch.where(torch.isposinf(flat), torch.full_like(out, -math.inf), out)
+        return out.reshape(shape)
 
     def icdf(self, q: Tensor) -> Tensor:
         q = _tensor(q, self._ref)

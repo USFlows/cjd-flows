@@ -41,7 +41,7 @@ Pipeline::
 The anomaly score is the latent norm (``scores.anomaly_scores(...,
 kinds=("latent_norm",))`` or :meth:`ConformalRegion.score`); for such a
 flow ``anomaly_scores`` computes only ``latent_norm`` by default and refuses
-the base-dependent ``nll``, ``typicality`` and ``hdr`` scores unless
+the base-dependent ``nll``, ``typicality``, ``hdr`` and ``hdr_tail`` scores unless
 :func:`refit_base` was applied or ``allow_unfitted_likelihood=True``.
 
 Likelihood: a flow trained this way still has a valid, normalised density,

@@ -238,7 +238,8 @@ It works with v1 flows (radial or Gaussian base) and with the 0.9 flows.
   bits/dim utilities in `cjd_flows.data.preprocess`. Affine preprocessing keeps
   the constant determinant; logit preprocessing does not.
 * **Anomaly / OOD detection**: `cjd_flows.scores.anomaly_scores` returns NLL,
-  latent norm, typicality `−log p_R(‖z‖)` and the HDR p-value, together with
+  latent norm, typicality `−log p_R(‖z‖)`, the HDR p-value and its negative
+  log `hdr_tail` (which, unlike `hdr`, does not saturate in high dimension), together with
   AUROC, AUPR and FPR@95 metrics. Uniformly scaling flows for one-class
   classification are studied in Abu Zaid et al. (2025),
   [arXiv:2510.09452](https://arxiv.org/abs/2510.09452).

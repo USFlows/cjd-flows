@@ -8,6 +8,44 @@ uses [semantic versioning](https://semver.org/).
 
 ### Added
 
+- **`hdr_tail` anomaly score and `NormDistribution.log_sf`** (#107):
+  `anomaly_scores(..., kinds=("hdr_tail",))` returns
+  `−log(1 − F_R(r)) = −log P(R ≥ r)` in float64, computed directly as an
+  upper tail in log space (below the median as `−log1p(−F)` with `F` computed
+  directly, so small CDF values are resolved too). It is strictly increasing in the
+  latent norm wherever the density is positive and the CDF is above the
+  float64 underflow, so it ranks like `latent_norm` (for `KhinchineNorm`
+  bases only up to the quadrature tolerance of about `1e-14` relative, on
+  plateaus of the mixing law); a NaN latent gives NaN
+  (not the most typical score) and an infinite one `+inf`. It stays finite far into the tail and
+  is in `ALL_KINDS`; it follows the same `LikelihoodNotFittedWarning` /
+  refusal rules as `hdr`. Every norm law gets `log_sf(r)` (float64; the base
+  class falls back to `log1p(−cdf)`, which saturates): chi for
+  `StandardNormal` and `GeneralizedGamma(Mixture)` / `GammaMixture` /
+  `WeibullMixture` via `log Q(a, x)` (`torch.special.gammaincc`, Legendre's
+  continued fraction, DLMF 8.9.2, where it underflows, and the series of
+  DLMF 8.7.1 for shapes `a < 1` at `x <= 1.5`, where `Q ≈ a E_1(x)` is tiny
+  and `gammaincc` cancels up to `x = 1.1`;
+  log-sum-exp over components), `LogNormalMixture` and `SplineNorm` via
+  `log_ndtr` / `-softplus` (component CDFs as `exp(log_ndtr)`, since
+  `torch.special.ndtr` returns 0 below `z ≈ -8.3`), `StudentTNorm` via the
+  incomplete beta continued fraction (DLMF 8.17.22), `KhinchineNorm` via
+  `E[S_C(r e^{E/d})]` by adaptive windowed Clenshaw–Curtis quadrature with
+  an error check (so separated mixing components are not missed; relative
+  tolerance `1e-14` of each window's own mass plus `1e-3` of the accumulated
+  integral, plus the rounding noise of the integrand; a `RuntimeWarning` if
+  `max_iter` windows do not suffice or windows are accepted unchecked, and
+  then the value is clamped to its upper bound `min(0, log S_C)` and not
+  routed to the below-median branch) and below the median
+  `log1p(−F_R)` with `F_R = E[F_C(r e^{E/d})]` by the same quadrature (so
+  narrow or separated components are resolved there too; float64 also for
+  float32 modules), `MonotoneProfileNorm` by suffix sums of its grid
+  plus quadrature of the exact density beyond it, and `TabulatedNorm` by
+  survival sums of its segment masses and the exact Gaussian tail; without a
+  tail it has no mass beyond the last knot, and `log_sf` returns a finite,
+  strictly decreasing tie-breaking surrogate there (phantom mass `e^{-700}`
+  decaying like `(r / r_last)^{-κ}`) instead of tied `-inf` values.
+
 - **Release pipeline** (adapted from AutStr): the manual workflow
   `prepare-release.yml` lets a release agent (Opus, sandboxed like the
   implementation agent) turn "Unreleased" into the version section, check
@@ -216,6 +254,11 @@ uses [semantic versioning](https://semver.org/).
 
 ### Fixed
 
+- The `hdr` score saturates at exactly `1.0` in high dimension (for a
+  Gaussian base with `d = 784` from a latent norm of about 36 on, typical
+  norms being about 28), so anomalies tie and the AUROC collapses (#107).
+  `hdr` keeps its meaning (`F_R(r)`, in `[0, 1]`); the documentation now
+  explains the saturation and recommends the new `hdr_tail` score there.
 - Conditioners with context (`MLP`, `ConvNet`, `LipschitzMLP`, MADE, Jet
   and the autoregressive layers, via `_prepare_context`) no longer branch in
   Python on the context size: a graph traced with batch size 1 (the default
