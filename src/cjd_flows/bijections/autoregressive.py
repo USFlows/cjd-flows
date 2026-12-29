@@ -29,6 +29,7 @@ from typing import Iterator, Optional, Sequence, Tuple, Union
 import torch
 import torch.utils.checkpoint
 from torch import Tensor, nn
+from torch.autograd import forward_ad
 
 from cjd_flows.bijections.linear import _validate_log_bound
 from cjd_flows.conditioners import MADE, _JetBlock, _prepare_context, _TokenMLP, make_activation
@@ -252,6 +253,25 @@ def _tracing_or_exporting() -> bool:
         return True
     is_exporting = getattr(getattr(torch, "compiler", None), "is_exporting", None)
     return bool(is_exporting()) if is_exporting is not None else False
+
+
+def _derivatives_tracked(tensors: Sequence[Tensor]) -> bool:
+    """``True`` if a derivative may be taken through a computation on ``tensors``.
+
+    Covers reverse mode (grad enabled and a tensor requires grad), forward-mode
+    dual tensors of :mod:`torch.autograd.forward_ad` (also under
+    ``torch.no_grad()``) and every active :mod:`torch.func` transform
+    (``jvp``, ``jacfwd``, ``grad``, ``vjp``, ``vmap``, ...), whose tangents
+    do not set ``requires_grad``. Conservative: any active ``torch.func``
+    transform counts, since its wrapped tensors may carry tangents.
+    """
+    if torch.is_grad_enabled() and any(t.requires_grad for t in tensors):
+        return True
+    functorch = getattr(torch._C, "_functorch", None)
+    peek = getattr(functorch, "peek_interpreter_stack", None)
+    if peek is not None and peek() is not None:
+        return True
+    return any(forward_ad.unpack_dual(t).tangent is not None for t in tensors)
 
 
 @contextlib.contextmanager
@@ -507,13 +527,16 @@ class TransformerAutoregressive(VolumePreserving):
                 ``|x^{k+1} - x^k| <= tol * (1 + |x^{k+1}|)`` (mixed
                 absolute/relative). Default ``16 eps`` of ``z.dtype`` for
                 float32/float64 (``2 eps`` for float16/bfloat16); must lie in
-                ``[0, 1)``.
+                ``[0, 1)``. ``tol=0`` disables early stopping. Early stopping
+                applies only without gradients (see below).
             max_iter: maximum number of parallel passes per block (default
                 and cap: the block length, after which the block is exact in
                 exact arithmetic). If a block has not converged after
                 ``max_iter < block length`` passes, the whole inverse is
                 recomputed with sequential decoding and a ``RuntimeWarning``
-                is emitted; an unconverged result is never returned.
+                is emitted; an unconverged result is never returned. Without
+                early stopping (``tol=0`` or gradients needed) ``max_iter``
+                below the block length always takes this fallback.
             block_size: tokens per Gauss-Seidel block (``"gauss_seidel"``
                 only); default ``ceil(N / 8)`` (the paper's 8 equal modules).
                 Values ``>= N`` give one block, i.e. Jacobi.
@@ -535,12 +558,25 @@ class TransformerAutoregressive(VolumePreserving):
                 used instead. Strict ``torch.export`` (Dynamo) drops this
                 warning; the fallback to sequential decoding still applies.
 
-        With autograd enabled the parallel methods differentiate through the
-        unrolled iterations (memory grows with the number of passes). The
-        gradient is then that of the truncated iteration; it equals the
-        gradient of the exact inverse when every block ran its full length,
-        and approximates it after early stopping. Use ``"sequential"`` when
-        exact gradients through samples matter (e.g. ``rsample`` in training).
+        Gradients: after ``k`` passes exactly the first ``k`` tokens of a block
+        are exact as functions of ``z`` (value and derivative); later tokens
+        may already have the right value but a wrong derivative. Therefore the
+        parallel methods never stop early when a derivative may be taken:
+        autograd is enabled and ``z``, the context or a parameter of the layer
+        requires grad; ``z``, the context, a parameter or a buffer is a
+        forward-mode dual tensor (:mod:`torch.autograd.forward_ad`, also under
+        ``torch.no_grad()``); or any :mod:`torch.func` transform (``jvp``,
+        ``jacfwd``, ``jacrev``, ``grad``, ...) is active. Every
+        block then runs its full length ``L`` and (forward or reverse) AD
+        differentiates through the unrolled passes, which gives the exact
+        derivative of the inverse (up to rounding). This costs ``L`` passes per block and memory for
+        all of them; ``"sequential"`` needs less of both.
+
+        ``torch.func.vmap`` over a batch dimension is not supported by the
+        parallel methods: their convergence and finiteness checks are
+        data-dependent control flow, which ``vmap`` rejects with a
+        ``RuntimeError``. Use ``"sequential"`` under ``vmap``, or pass the
+        batch directly (``z`` is already batched).
         """
         method, tol, max_iter, block_size = self._resolve_inverse_settings(method, tol, max_iter, block_size)
         if method != "sequential" and _tracing_or_exporting():
@@ -563,16 +599,35 @@ class TransformerAutoregressive(VolumePreserving):
                 bs = N
             else:
                 bs = block_size if block_size is not None else max(1, math.ceil(N / _DEFAULT_GS_SEGMENTS))
+            bs = min(bs, N)
             tol = _default_tol(z.dtype) if tol is None else tol
-            x = self._decode_iterative(z, c, min(bs, N), tol, max_iter)
-            if x is None:
+            # After k passes exactly the first k tokens of a block are exact in value *and*
+            # derivative; later tokens can have the right value with a wrong derivative. So
+            # stopping early is only allowed when no derivative is taken (reverse or forward
+            # mode, torch.func transforms), and tol=0 never stops.
+            needs_grad = _derivatives_tracked([z, c, *self.parameters(), *self.buffers()])
+            early_stop = tol > 0 and not needs_grad
+            if not early_stop and max_iter is not None and max_iter < bs:
+                reason = (
+                    "derivatives may be tracked or a torch.func transform is active" if needs_grad else "tol=0"
+                )
                 warnings.warn(
-                    f"TransformerAutoregressive.inverse: the {method} iteration did not converge within "
-                    f"max_iter={max_iter} (tol={tol}); falling back to sequential decoding",
+                    f"TransformerAutoregressive.inverse: the {method} iteration runs without early stopping "
+                    f"({reason}) and is not exact within max_iter={max_iter} < block length {bs}; "
+                    "falling back to sequential decoding",
                     RuntimeWarning,
                     stacklevel=2,
                 )
-            elif not bool(torch.isfinite(x).all()) and bool(torch.isfinite(z).all()):
+            else:
+                x = self._decode_iterative(z, c, bs, tol, max_iter, early_stop)
+                if x is None:
+                    warnings.warn(
+                        f"TransformerAutoregressive.inverse: the {method} iteration did not converge within "
+                        f"max_iter={max_iter} (tol={tol}); falling back to sequential decoding",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+            if x is not None and not bool(torch.isfinite(x).all()) and bool(torch.isfinite(z).all()):
                 warnings.warn(
                     f"TransformerAutoregressive.inverse: the {method} iteration produced non-finite values; "
                     "falling back to sequential decoding",
@@ -601,15 +656,26 @@ class TransformerAutoregressive(VolumePreserving):
         return _validate_inverse_settings(method, tol, max_iter, block_size)
 
     def _decode_iterative(
-        self, z: Tensor, c: Tensor, block_size: int, tol: float, max_iter: Optional[int]
+        self,
+        z: Tensor,
+        c: Tensor,
+        block_size: int,
+        tol: float,
+        max_iter: Optional[int],
+        early_stop: bool = True,
     ) -> Optional[Tensor]:
         """GS-Jacobi decoding (Liu and Qin 2025, Algorithm 1) of one layer.
 
         Blocks ``[a, b)`` of ``block_size`` tokens are solved in order. Within a
         block, Jacobi passes ``x_blk <- invert(z_blk, params(x_<a, x_blk))``
         start from ``x_blk = z_blk``; keys/values of the finished tokens
-        ``< a`` are cached. Returns ``None`` if a block did not converge
-        within ``max_iter`` passes (``max_iter`` below its length).
+        ``< a`` are cached. With ``early_stop`` a block stops once the change
+        satisfies ``tol``; without it every block runs ``min(max_iter, L)``
+        passes (the caller ensures ``max_iter >= L``). ``early_stop`` is also
+        switched off when the first iterate carries a derivative (requires
+        grad, forward-mode tangent). Returns ``None`` if a
+        block did not converge within ``max_iter`` passes (``max_iter`` below
+        its length).
         """
         B, N = z.shape[0], self.num_tokens
         caches = [dict() for _ in self.blocks]
@@ -625,7 +691,12 @@ class TransformerAutoregressive(VolumePreserving):
             converged = False
             for _ in range(n_iter):
                 x_new = self._invert_token(z_blk, self._block_params(x_blk, first, pos, c, caches, store=False))
-                converged = bool(((x_new - x_blk).abs() <= tol * (1 + x_new.abs())).all())
+                if early_stop and _derivatives_tracked([x_new]):
+                    # a derivative source the input check missed (e.g. a tangent on a
+                    # non-parameter attribute): never stop early from here on
+                    early_stop = False
+                if early_stop:
+                    converged = bool(((x_new - x_blk).abs() <= tol * (1 + x_new.abs())).all())
                 x_blk = x_new
                 if converged:
                     break

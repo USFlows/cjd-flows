@@ -17,7 +17,15 @@ uses [semantic versioning](https://semver.org/).
   values of finished blocks cached. Because the map is causal, a block of `L`
   tokens is exact after `L` passes, also with `scale=True`. The iteration
   stops early once `|x^{k+1} - x^k| <= tol (1 + |x^{k+1}|)` (default
-  `16 eps` of the dtype). If it has not converged within `max_iter`, or
+  `16 eps` of the dtype), but only when no derivative is taken: `tol=0` never
+  stops early, and when autograd is enabled and `z`, the context or a
+  parameter requires grad, when an input or parameter is a forward-mode dual
+  tensor (`torch.autograd.forward_ad`, also under `torch.no_grad()`), or
+  inside a `torch.func` transform (`jvp`, `jacfwd`, `jacrev`, ...), every block
+  runs its full length, so reverse- and forward-mode derivatives through the
+  parallel inverse are exact (an early stop can leave the right values with
+  wrong derivatives). Batched `torch.func.vmap` is not supported by the
+  parallel methods (data-dependent convergence checks). If it has not converged within `max_iter`, or
   produces non-finite values, the layer decodes sequentially and emits a
   `RuntimeWarning`. The context manager `cjd_flows.bijections.transformer_inverse`
   selects the method for every such layer of a flow (`Flow.sample`,

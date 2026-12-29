@@ -150,11 +150,257 @@ def test_gradients_flow_through_parallel_inverse(method, block_size):
 
     g_seq = grads()
     g_def = grads(**_kw(method, block_size))
-    g_full = grads(tol=0.0, **_kw(method, block_size))  # no early stopping: exact gradient
+    g_full = grads(tol=0.0, **_kw(method, block_size))
     for gs, gd, gf in zip(g_seq, g_def, g_full):
         assert gd is not None and torch.isfinite(gd).all()
+        # no early stopping under grad, also with the default tol: exact gradients
         assert torch.allclose(gf, gs, atol=1e-8)
-        assert torch.allclose(gd, gs, atol=1e-6)
+        assert torch.allclose(gd, gs, atol=1e-8)
+
+
+def _fixed_point_layer(scale):
+    """Random layer with ``params(0)`` = 0 for the shift: ``z = 0`` has the fixed point ``x = 0``.
+
+    With ``x^0 = z = 0`` the first pass already returns the exact value 0, so a
+    value-based stop happens after one pass, while the derivative of token ``i``
+    still lacks the chain through tokens ``< i - 1`` (review of #159).
+    """
+    torch.manual_seed(12)
+    layer = TransformerAutoregressive((N, D), embed_dim=16, depth=2, num_heads=2, scale=scale)
+    perturb(layer, 0.3)
+    with torch.no_grad():
+        layer.head.weight.copy_(0.5 * torch.randn_like(layer.head.weight))
+        # every token sees the same embeddings at x = 0: the start token equals inp(0)
+        layer.pos_embed.zero_()
+        layer.start.copy_(layer.inp.bias.view(1, 1, -1))
+    layer = layer.double()
+    x0 = torch.zeros(1, N, D, dtype=torch.float64)
+    with torch.no_grad():
+        p0 = layer._params(x0, layer._embed_context(None, 1, x0))
+        assert torch.allclose(p0, p0[:, :1].expand_as(p0), atol=1e-12)  # same for all tokens
+        layer.head.bias.sub_(p0[0, 0])
+        assert layer._params(x0, layer._embed_context(None, 1, x0)).abs().max() < 1e-12
+    return layer
+
+
+@pytest.mark.parametrize("scale", [False, True])
+@pytest.mark.parametrize("method,block_size", [("jacobi", None), ("gauss_seidel", 3)])
+@pytest.mark.parametrize("tol", [None, 0.0])
+def test_fixed_point_gradients_match_sequential(scale, method, block_size, tol):
+    # values converge after one pass at z = 0; gradients must still be those of the exact inverse
+    layer = _fixed_point_layer(scale)
+    z0 = torch.zeros(1, N, D, dtype=torch.float64)
+    kw = _kw(method, block_size)
+    n_blocks = 1 if block_size is None else -(-N // block_size)
+    with torch.no_grad():
+        # without grad the default tol stops every block after its first pass, at the exact value
+        assert _count_iterations(layer, lambda: layer.inverse(z0, **kw)) == n_blocks
+        assert layer.inverse(z0, **kw).abs().max() < 1e-12
+    if tol is not None:
+        kw["tol"] = tol
+
+    # Jacobian w.r.t. z, e.g. dx_2/dz_0 (Copilot's example)
+    def jac(**k):
+        return torch.autograd.functional.jacobian(lambda t: layer.inverse(t, **k), z0)
+
+    j_seq, j_par = jac(), jac(**kw)
+    c = layer._embed_context(None, 1, z0)
+    j_one = torch.autograd.functional.jacobian(lambda t: layer._invert_token(t, layer._params(t, c)), z0)
+    # a single pass (what an early stop returned) has the right value but a wrong derivative
+    assert (j_one[0, 2, :, 0, 0, :] - j_seq[0, 2, :, 0, 0, :]).abs().max() > 1e-3
+    assert torch.allclose(j_par, j_seq, atol=1e-10, rtol=0)
+
+    # gradients w.r.t. z and the layer parameters at a point near the fixed point
+    w = torch.randn(1, N, D, dtype=torch.float64)
+
+    def grads(**k):
+        layer.zero_grad(set_to_none=True)
+        zz = z0.clone().requires_grad_(True)
+        (layer.inverse(zz, **k) * w).sum().backward()
+        return [zz.grad] + [p.grad for p in layer.parameters()]
+
+    for gs, gp in zip(grads(), grads(**kw)):
+        if gs is None:
+            assert gp is None or gp.abs().max() == 0
+            continue
+        assert gp is not None and torch.allclose(gp, gs, atol=1e-10, rtol=0)
+
+
+def _math_sdpa():
+    # the CPU flash SDPA kernel has no forward AD (also on the sequential path)
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    return sdpa_kernel(SDPBackend.MATH)
+
+
+@pytest.mark.parametrize("scale", [False, True])
+@pytest.mark.parametrize("method,block_size", [("jacobi", None), ("gauss_seidel", 3)])
+@pytest.mark.parametrize(
+    "mode",
+    ["func_jvp_frozen", "func_jvp_no_grad", "fwad_no_grad", "fwad_frozen", "jacfwd_frozen", "jacfwd_no_grad"],
+)
+def test_fixed_point_forward_mode_ad_matches_sequential(scale, method, block_size, mode):
+    # forward-mode tangents do not set requires_grad: the early stop must still be disabled
+    # (internal review of #90: JVP errors of 3.5 / 47 before the fix)
+    from torch.autograd import forward_ad as fwAD
+
+    layer = _fixed_point_layer(scale)
+    z0 = torch.zeros(1, N, D, dtype=torch.float64)
+    t = torch.randn(1, N, D, dtype=torch.float64, generator=torch.Generator().manual_seed(3))
+    kw = _kw(method, block_size)
+    if mode.endswith("frozen"):
+        layer.requires_grad_(False)
+    ctx = torch.no_grad() if mode.endswith("no_grad") else torch.enable_grad()
+
+    def jvp(**k):
+        if mode.startswith("func_jvp"):
+            return torch.func.jvp(lambda u: layer.inverse(u, **k), (z0,), (t,))[1]
+        if mode.startswith("jacfwd"):
+            return torch.func.jacfwd(lambda u: layer.inverse(u, **k))(z0)
+        with fwAD.dual_level():
+            return fwAD.unpack_dual(layer.inverse(fwAD.make_dual(z0, t), **k)).tangent
+
+    with _math_sdpa(), ctx:
+        ref, par = jvp(), jvp(**kw)
+        # without tangents the value criterion still stops after one pass per block
+        n_blocks = 1 if block_size is None else -(-N // block_size)
+        with torch.no_grad():
+            assert _count_iterations(layer, lambda: layer.inverse(z0, **kw)) == n_blocks
+    assert torch.isfinite(ref).all() and ref.abs().max() > 1e-3
+    assert torch.allclose(par, ref, atol=1e-10, rtol=0)
+
+
+def test_forward_mode_parameter_tangents_disable_early_stop():
+    # a tangent only on a parameter (torch.func.functional_call under jvp, or a dual parameter)
+    from torch.autograd import forward_ad as fwAD
+
+    layer = _fixed_point_layer(True)
+    layer.requires_grad_(False)
+    z0 = torch.zeros(1, N, D, dtype=torch.float64)
+    name = "head.weight"
+    p = dict(layer.named_parameters())[name]
+    tp = torch.randn(p.shape, dtype=p.dtype, generator=torch.Generator().manual_seed(4))
+
+    class _Inverse(torch.nn.Module):
+        def __init__(self, inner):
+            super().__init__()
+            self.inner = inner
+
+        def forward(self, z, **k):
+            return self.inner.inverse(z, **k)
+
+    wrapper = _Inverse(layer)
+
+    def f(w, **k):
+        return torch.func.functional_call(wrapper, {"inner." + name: w}, (z0,), k)
+
+    with _math_sdpa(), torch.no_grad():
+        ref = torch.func.jvp(lambda w: f(w), (p,), (tp,))[1]
+        par = torch.func.jvp(lambda w: f(w, method="jacobi"), (p,), (tp,))[1]
+        assert torch.allclose(par, ref, atol=1e-10, rtol=0)
+        assert ref.abs().max() > 1e-3
+        # forward_ad with functional_call (parameters swapped for dual tensors), no torch.func
+        with fwAD.dual_level():
+            out_fc = fwAD.unpack_dual(f(fwAD.make_dual(p.detach(), tp), method="jacobi")).tangent
+        assert torch.allclose(out_fc, ref, atol=1e-10, rtol=0)
+        # a dual tensor on a plain (non-parameter) attribute: caught by the check of the iterate
+        with fwAD.dual_level():
+            orig = layer.head.weight
+            dual = fwAD.make_dual(orig.detach(), tp)
+            del layer.head.weight
+            layer.head.weight = dual
+            try:
+                count = _count_iterations(layer, lambda: layer.inverse(z0, method="jacobi"))
+                out = fwAD.unpack_dual(layer.inverse(z0, method="jacobi")).tangent
+            finally:
+                del layer.head.weight
+                layer.head.weight = orig
+    assert count == N
+    assert torch.allclose(out, ref, atol=1e-10, rtol=0)
+
+
+def test_derivatives_tracked_detection():
+    from torch.autograd import forward_ad as fwAD
+
+    from cjd_flows.bijections.autoregressive import _derivatives_tracked
+
+    x = torch.randn(3, dtype=torch.float64)
+    assert not _derivatives_tracked([x])
+    assert _derivatives_tracked([x.clone().requires_grad_(True)])
+    with torch.no_grad():
+        assert not _derivatives_tracked([x.clone().requires_grad_(True)])
+        with fwAD.dual_level():
+            assert _derivatives_tracked([x, fwAD.make_dual(x, torch.ones_like(x))])
+            assert not _derivatives_tracked([x])
+    seen = []
+    torch.func.jvp(lambda u: (seen.append(_derivatives_tracked([x])), u)[1], (x,), (x,))
+    torch.func.vmap(lambda u: (seen.append(_derivatives_tracked([x])), u)[1])(x[:, None])
+    assert seen == [True, True]
+
+
+def test_vmap_parallel_inverse_fallback_warning_and_limit():
+    # re-review of #90: under vmap (no derivative taken) the fallback warning must not claim
+    # that derivatives are tracked, and batched vmap of the parallel iteration is documented
+    # as unsupported (data-dependent checks)
+    layer = _fixed_point_layer(True)
+    z = torch.randn(4, 1, N, D, dtype=torch.float64, generator=torch.Generator().manual_seed(5))
+    with torch.no_grad():
+        ref = layer.inverse(z.squeeze(1))
+        with pytest.warns(RuntimeWarning, match="torch.func transform is active") as rec:
+            out = torch.func.vmap(lambda u: layer.inverse(u, method="jacobi", max_iter=3))(z)
+        assert all("derivatives are tracked" not in str(w.message) for w in rec)
+        assert torch.allclose(out.squeeze(1), ref, atol=1e-10, rtol=0)
+        with pytest.raises(RuntimeError, match="data-dependent control flow"):
+            torch.func.vmap(lambda u: layer.inverse(u, method="jacobi"))(z)
+
+
+def _count_iterations(layer, fn):
+    count = [0]
+    inv = layer._invert_token
+
+    def counting(*a):
+        count[0] += 1
+        return inv(*a)
+
+    layer._invert_token = counting
+    try:
+        fn()
+    finally:
+        del layer._invert_token
+    return count[0]
+
+
+@pytest.mark.parametrize("method,block_size,n_blocks", [("jacobi", None, 1), ("gauss_seidel", 3, 3)])
+def test_early_stopping_only_without_grad(method, block_size, n_blocks):
+    # identity layer (zero head): the first pass is already the fixed point
+    torch.manual_seed(13)
+    layer = TransformerAutoregressive((N, D), embed_dim=16, depth=2, num_heads=2).double()
+    z = torch.randn(2, N, D, dtype=torch.float64)
+    kw = _kw(method, block_size)
+    full = N  # sum of the block lengths
+    with torch.no_grad():
+        assert _count_iterations(layer, lambda: layer.inverse(z, **kw)) == n_blocks  # stops early
+        assert _count_iterations(layer, lambda: layer.inverse(z, tol=0.0, **kw)) == full  # tol=0: never
+    # with grad: no early stopping, whether the gradient comes from z or from the parameters
+    assert _count_iterations(layer, lambda: layer.inverse(z, **kw)) == full
+    assert _count_iterations(layer, lambda: layer.inverse(z.clone().requires_grad_(True), **kw)) == full
+    layer.requires_grad_(False)
+    assert _count_iterations(layer, lambda: layer.inverse(z, **kw)) == n_blocks  # nothing requires grad
+    assert _count_iterations(layer, lambda: layer.inverse(z.clone().requires_grad_(True), **kw)) == full
+
+
+def test_no_early_stop_with_small_max_iter_falls_back():
+    # under grad (or tol=0) max_iter below the block length cannot be exact: sequential with a warning
+    torch.manual_seed(14)
+    layer = TransformerAutoregressive((N, D), embed_dim=16, depth=2, num_heads=2).double()
+    z = torch.randn(2, N, D, dtype=torch.float64)
+    with pytest.warns(RuntimeWarning, match="without early stopping.*falling back to sequential"):
+        x = layer.inverse(z, method="jacobi", max_iter=1)
+    assert torch.equal(x, layer.inverse(z))
+    assert _count_iterations(layer, lambda: layer.inverse(z, method="jacobi", max_iter=N)) == N
+    with torch.no_grad(), warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert torch.equal(layer.inverse(z, method="jacobi", max_iter=1), z)  # no grad: stops after one pass
 
 
 def test_validation():

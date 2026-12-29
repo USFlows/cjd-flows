@@ -51,9 +51,14 @@ def test_count_passes_flags_fallback():
     with torch.no_grad(), warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         passes, fallback = bench._count_passes(
+            layer, lambda: layer.inverse(z, method="jacobi", max_iter=2)
+        )
+        assert fallback and passes == 2 + N  # two unconverged passes, then sequential
+        # tol=0 never stops early, so max_iter < N cannot be exact: sequential at once
+        passes, fallback = bench._count_passes(
             layer, lambda: layer.inverse(z, method="jacobi", tol=0.0, max_iter=2)
         )
-    assert fallback and passes == 2 + N
+        assert fallback and passes == N
 
 
 def test_effective_block_size():

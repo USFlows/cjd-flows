@@ -32,8 +32,9 @@ Autoregressive layers
 inverts sequentially with a key/value cache by default. ``inverse(z,
 method="jacobi" | "gauss_seidel")`` uses the parallel fixed-point iteration
 of GS-Jacobi sampling (Liu and Qin 2025, arXiv:2505.12849), which is exact
-after at most ``block_size`` passes per block, stops early at ``tol``, and
-falls back to sequential decoding with a ``RuntimeWarning`` if it has not
+after at most ``block_size`` passes per block, stops early at ``tol`` (only
+without gradients; ``tol=0`` never stops early, and under autograd every
+block runs its full length, so gradients are exact), and falls back to sequential decoding with a ``RuntimeWarning`` if it has not
 converged within ``max_iter``. The context manager
 :func:`~cjd_flows.bijections.autoregressive.transformer_inverse` selects the
 method for every such layer of a flow (``Flow.sample``, ``rsample``,

@@ -64,6 +64,16 @@ over all tokens at once; `method="gauss_seidel"` processes blocks of
 A block of `L` tokens is exact after at most `L` passes; the iteration stops
 earlier once the change falls below `tol`. If it has not converged within
 `max_iter`, the layer decodes sequentially and emits a `RuntimeWarning`.
+Early stopping only happens when no derivative is taken and never with
+`tol=0`: after `k` passes later tokens can already have the right value but
+not yet the right derivative. So when something requires grad (with autograd
+enabled), an input or parameter carries a forward-mode tangent
+(`torch.autograd.forward_ad`, also under `torch.no_grad()`), or a `torch.func`
+transform (`jvp`, `jacfwd`, `jacrev`, `grad`, ...) is active, every block runs
+its full length and derivatives through the parallel inverse are exact.
+Batched `torch.func.vmap` is not supported by the parallel methods (their
+convergence checks are data-dependent control flow, which `vmap` rejects);
+use `"sequential"` there or pass the batch directly.
 
 Select the method for every transformer layer of a flow with a context
 manager:
