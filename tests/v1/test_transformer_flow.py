@@ -5,6 +5,7 @@ import torch
 
 from cjd_flows import Chain, TransformerFlow, load, save
 from cjd_flows.bijections import GlobalScale, Patchify, Shift, TransformerAutoregressive
+from cjd_flows.conditioners import _JetBlock
 from cjd_flows.models import TransformerFlow as TransformerFlowDirect
 from cjd_flows.testing import check_bijection, jacobian_log_abs_det
 
@@ -172,6 +173,10 @@ def test_float32_sampling_roundtrip_with_saturated_scales_at_default_clamp(seed,
     flow = TransformerFlow(shape, blocks=4, scale=True, **kw)
     with torch.no_grad():
         for m in flow.modules():
+            if isinstance(m, _JetBlock):
+                # open the adaLN-zero gates: attention and MLP are active, as after training
+                m.ada[-1].weight.normal_(0, 0.1)
+                m.ada[-1].bias.normal_(0, 0.5)
             if isinstance(m, TransformerAutoregressive):
                 m.head.weight.normal_(0, std)
                 D = m.token_dim
