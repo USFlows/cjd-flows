@@ -99,7 +99,8 @@ good it is in general.
    passed to the agent and refine the proposal. Before the branch is pushed,
    an independent reviewer agent checks the change against
    `.github/agent/review-checklist.md` and the paper, and the implementer
-   fixes what it finds. The scout rates each proposal's complexity
+   fixes what it finds; if the fixes changed code, the reviewer checks them
+   once more and the implementer gets one more fix session. The scout rates each proposal's complexity
    (label `complexity:low|medium|high`, changeable before approval); `low`
    is implemented by Sonnet, everything else by Opus.
 4. **Revision:** once the pull request is open, unresolved review threads (by

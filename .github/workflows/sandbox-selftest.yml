@@ -41,7 +41,7 @@ jobs:
         run: |
           export UV_PYTHON_INSTALL_DIR="$HOME/.local/share/uv/python"
           uv venv
-          uv pip install -e . --group dev
+          uv pip install -e ".[eval,onnx]" --group dev
       - name: Set up the sandbox and test it (same as implement.yml)
         run: |
           .github/agent/sbx-setup.sh

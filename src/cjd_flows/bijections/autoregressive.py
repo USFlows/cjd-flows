@@ -22,6 +22,7 @@ import torch
 import torch.utils.checkpoint
 from torch import Tensor, nn
 
+from cjd_flows.bijections.linear import _validate_log_bound
 from cjd_flows.conditioners import MADE, _JetBlock, _prepare_context, _TokenMLP, make_activation
 from cjd_flows.core import ShapeLike, VolumePreserving, as_shape
 
@@ -235,7 +236,9 @@ class TransformerAutoregressive(VolumePreserving):
         context_dim: context size (``0``: unconditional).
         reverse: process the tokens in reverse order.
         scale: add zero-sum log-scales per token (see above).
-        clamp: soft bound of the raw log-scale (``None`` disables it).
+        clamp: soft bound of the raw log-scale (``None`` disables it); a float must lie in
+            ``[1e-6, 40]``, otherwise ``ValueError``. The cap keeps ``exp`` of the
+            zero-sum centred log-scale (below ``2 * clamp``) finite in float32.
         qk_norm: RMSNorm on per-head queries/keys.
         nonlinearity: token MLP activation (default GELU).
         grad_checkpointing: recompute block activations in backward.
@@ -269,7 +272,7 @@ class TransformerAutoregressive(VolumePreserving):
         self.context_dim = int(context_dim)
         self.reverse = bool(reverse)
         self.scale = bool(scale)
-        self.clamp = clamp
+        self.clamp = _validate_log_bound("clamp", clamp)
         self.grad_checkpointing = grad_checkpointing
 
         self.inp = nn.Linear(D, embed_dim)
