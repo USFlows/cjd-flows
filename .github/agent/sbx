@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# sbx: run one shell command for the implementation agent inside a bubblewrap
+# sandbox. It is the agent's only Bash command (implement.yml allows
+# `Bash(sbx:*)` and nothing else), so everything the agent executes -- tests,
+# scripts, the code it writes -- runs here:
+#
+#   * new PID, IPC, UTS, cgroup, user and network namespaces: no view of the
+#     runner's or Claude's processes (/proc/<pid>/environ), no network;
+#   * empty environment (only PATH, HOME, LANG, VIRTUAL_ENV are set): no
+#     tokens, no Actions runtime credentials;
+#   * read-only system (/usr, /etc, /opt), $HOME replaced by an empty tmpfs
+#     (hides the runner's temp dir with the Actions command files, Claude's
+#     config and the tool caches), the workspace writable except .git;
+#   * no_new_privs (set by bwrap): setuid binaries such as sudo do not work.
+#
+# Usage: sbx '<shell command>'   (one argument, run with bash -c)
+#        sbx <program> [args...]
+set -euo pipefail
+
+# Configuration comes from root-owned files that a trusted workflow step
+# writes before the agent starts (see implement.yml), never from anything the
+# sandboxed code or the agent can change:
+#   /etc/sbx/workspace  the absolute path of the checkout
+#   /etc/sbx/binds      extra host directories to bind read-only, one per
+#                       line (e.g. the uv-managed Python the venv links to)
+conf=/etc/sbx
+for f in "$conf/workspace" "$conf/binds"; do
+  if [ ! -f "$f" ] || [ -L "$f" ] || [ "$(stat -c %u "$f")" != 0 ]; then
+    echo "sbx: $f missing or not a root-owned regular file" >&2; exit 2
+  fi
+done
+ws="$(head -n1 "$conf/workspace")"
+case "$ws" in /*) ;; *) echo "sbx: workspace must be absolute" >&2; exit 2 ;; esac
+[ -d "$ws/.git" ] || { echo "sbx: $ws is not a git checkout" >&2; exit 2; }
+
+if [ "$#" -eq 0 ]; then
+  echo "usage: sbx '<shell command>'" >&2
+  exit 2
+fi
+if [ "$#" -eq 1 ]; then
+  cmd=(bash -c "$1")
+else
+  cmd=("$@")
+fi
+
+args=(
+  --die-with-parent --new-session
+  --unshare-all
+  --clearenv
+  --setenv PATH "$ws/.venv/bin:/usr/local/bin:/usr/bin:/bin"
+  --setenv HOME /tmp/home
+  --setenv LANG C.UTF-8
+  --setenv PYTHONDONTWRITEBYTECODE 1
+  --setenv MPLBACKEND Agg
+  --ro-bind /usr /usr
+  --ro-bind /etc /etc
+  --symlink usr/bin /bin
+  --symlink usr/sbin /sbin
+  --symlink usr/lib /lib
+  --proc /proc
+  --dev /dev
+  --tmpfs /dev/shm
+  --tmpfs /tmp
+  --dir /tmp/home
+  --tmpfs /home
+)
+for d in /lib64 /lib32; do
+  [ -e "$d" ] && args+=(--symlink "usr${d}" "$d")
+done
+[ -d /opt ] && args+=(--ro-bind /opt /opt)
+
+[ -d "$ws/.venv" ] && args+=(--setenv VIRTUAL_ENV "$ws/.venv")
+while IFS= read -r dir; do
+  [ -n "$dir" ] || continue
+  args+=(--ro-bind "$dir" "$dir")
+done < "$conf/binds"
+
+# Workspace writable, its .git read-only (hooks and config would otherwise
+# run code outside the sandbox the next time a step uses git).
+args+=(--bind "$ws" "$ws" --ro-bind "$ws/.git" "$ws/.git" --chdir "$ws")
+
+# Start bwrap itself with an empty environment: with a PID namespace, bwrap's
+# own init process is PID 1 inside the sandbox, and its /proc/1/environ would
+# otherwise still show the caller's environment.
+exec env -i /usr/bin/bwrap "${args[@]}" -- "${cmd[@]}"

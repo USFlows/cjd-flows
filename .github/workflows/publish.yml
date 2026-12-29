@@ -2,7 +2,9 @@ name: publish
 
 # Publishes via trusted publishing (OIDC, no API token).
 #
-# * Pushing a version tag `v*` publishes to PyPI (environment `pypi`).
+# * Publishing a GitHub release `vX.Y.Z` publishes to PyPI (environment
+#   `pypi`). The release is created as a draft by release.yml (see
+#   prepare-release.yml for the whole cascade); a draft starts nothing.
 # * Running the workflow manually (Actions -> publish -> Run workflow) publishes
 #   the current version to TestPyPI (environment `testpypi`) as a dry run.
 #
@@ -12,24 +14,26 @@ name: publish
 # the GitHub repository settings.
 
 on:
-  push:
-    tags: ["v*"]
+  release:
+    types: [published]
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
       - name: Check that the tag matches the project version
-        if: github.event_name == 'push'
+        if: github.event_name == 'release'
+        env:
+          TAG: ${{ github.event.release.tag_name }}
         run: |
           version="$(uv version --short)"
-          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
-            echo "Tag ${GITHUB_REF_NAME} does not match project version ${version}" >&2
+          if [ "v${version}" != "${TAG}" ]; then
+            echo "Tag ${TAG} does not match project version ${version}" >&2
             exit 1
           fi
       - name: Build sdist and wheel
@@ -41,7 +45,7 @@ jobs:
           uv venv /tmp/wheel-env
           VIRTUAL_ENV=/tmp/wheel-env uv pip install dist/*.whl
           /tmp/wheel-env/bin/python -c "import sys, cjd_flows.core; assert 'pyro' not in sys.modules"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
@@ -56,7 +60,7 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist/
@@ -65,7 +69,7 @@ jobs:
           repository-url: https://test.pypi.org/legacy/
 
   publish:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')
     needs: build
     runs-on: ubuntu-latest
     environment:
@@ -74,7 +78,7 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist/

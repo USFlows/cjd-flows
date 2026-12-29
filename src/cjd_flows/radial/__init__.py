@@ -44,9 +44,27 @@ from .norms import (
     WeibullMixture,
     fit_norm_to_radii,
 )
+from .recalibration import (
+    RecalibrationReport,
+    TabulatedNorm,
+    fit_latent_recalibration,
+    latent_ece,
+    latent_norms,
+    latent_pit,
+    recalibrate_flow,
+    recalibration_report,
+)
 from .splines import rq_spline
 
 __all__ = [
+    "TabulatedNorm",
+    "RecalibrationReport",
+    "latent_norms",
+    "latent_pit",
+    "latent_ece",
+    "fit_latent_recalibration",
+    "recalibrate_flow",
+    "recalibration_report",
     "RadialBase",
     "RadialMixture",
     "NormDistribution",

@@ -22,7 +22,9 @@ builder arguments are not JSON-serializable (e.g. a custom conditioner
 factory or a base distribution instance), are saved without configuration and
 loaded into a model you construct yourself: ``load(path, model=my_flow)``.
 
-Optimizer, scheduler and EMA state are not part of the file.
+The training objective (``flow.objective``, e.g. ``"minimal_volume"`` after
+:func:`cjd_flows.oneclass.fit_minimal_volume`) is stored and restored as
+well. Optimizer, scheduler and EMA state are not part of the file.
 """
 
 from __future__ import annotations
@@ -38,6 +40,8 @@ from typing import Any, Callable, Dict, Optional, Union
 
 import torch
 from torch import nn
+
+from cjd_flows.core import OBJECTIVE_MLE
 
 __all__ = ["save", "load", "load_metadata", "register_builder", "FORMAT_VERSION"]
 
@@ -272,6 +276,7 @@ def save(flow: nn.Module, path: PathLike, metadata: Optional[dict] = None) -> Pa
         "dtype": str(dtype).replace("torch.", "") if dtype is not None else "",
         "dtypes": json.dumps(_tensor_dtypes(flow)),
         "metadata": meta_json,
+        "objective": str(getattr(flow, "objective", OBJECTIVE_MLE)),
         "state_dict": {k: _portable(k, v) for k, v in flow.state_dict().items()},
     }
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -291,14 +296,26 @@ def _read(path: PathLike) -> dict:
     return payload
 
 
+def _objective(payload: dict) -> str:
+    """Training objective stored in a file; ``"mle"`` for files written before it was recorded."""
+    objective = payload.get("objective", OBJECTIVE_MLE)
+    if not isinstance(objective, str) or not objective:
+        raise ValueError(f"invalid training objective {objective!r} in the file")
+    return objective
+
+
 def load_metadata(path: PathLike) -> dict:
-    """Returns the builder configuration, versions and user metadata of a saved file (no model is built)."""
+    """Returns the builder configuration, versions, training objective and user metadata of a saved file.
+
+    No model is built.
+    """
     payload = _read(path)
     return {
         "config": json.loads(payload["config"]) if payload["config"] else None,
         "library_version": payload["library_version"],
         "format_version": payload["format_version"],
         "dtype": payload["dtype"] or None,
+        "objective": _objective(payload),
         "metadata": json.loads(payload["metadata"]),
     }
 
@@ -324,9 +341,12 @@ def load(
         The flow in eval mode, with the saved dtype of every parameter and
         buffer (when rebuilt, also for mixed precision) and the saved weights
         and buffers (including data-dependent initialization
-        flags such as :class:`~cjd_flows.bijections.Shift` ``initialized``).
+        flags such as :class:`~cjd_flows.bijections.Shift` ``initialized``)
+        and the saved training ``objective`` (``"mle"`` for files that do not
+        record one), also on a supplied model.
     """
     payload = _read(path)
+    objective = _objective(payload)
     saved_version = str(payload["library_version"])
     from cjd_flows import __version__
 
@@ -350,6 +370,8 @@ def load(
     # saved dtypes win, also for a supplied model (load_state_dict would cast silently)
     _restore_dtypes(model, json.loads(payload.get("dtypes") or "{}"))
     model.load_state_dict(payload["state_dict"], strict=strict)
+    if objective != OBJECTIVE_MLE or hasattr(model, "objective"):
+        model.objective = objective
     if map_location is not None:
         model = model.to(map_location)
     return model.eval()

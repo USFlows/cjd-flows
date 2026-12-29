@@ -19,11 +19,16 @@ unless ``with_context=False`` (then ``flow.default_context`` is baked in).
 
 The legacy TorchScript exporter (``dynamo=False``) is used if available
 (it needs only ``onnx``); otherwise the dynamo exporter (needs ``onnxscript``).
+With the automatic choice, models containing ops the legacy exporter cannot
+handle (``nn.RMSNorm``) go straight to dynamo, because a failed legacy attempt
+prints a very long graph dump; other models use legacy first, dynamo as
+fallback. No output is captured or redirected.
 """
 
 from __future__ import annotations
 
 import inspect
+import logging
 import warnings
 from pathlib import Path
 from typing import Dict, Optional, Union
@@ -40,6 +45,42 @@ _IO = {
 }
 
 
+def _short(e: BaseException, max_lines: int = 3, max_chars: int = 300) -> str:
+    """``Type: first lines of the message``, truncated, without graph dumps."""
+    lines = (str(e).strip().splitlines() or [""])
+    text = "\n".join(lines[:max_lines])
+    cut = len(lines) > max_lines or len(text) > max_chars
+    text = text[:max_chars]
+    return f"{type(e).__name__}: {text}" + (" [...truncated]" if cut else "")
+
+
+#: Module types the legacy TorchScript exporter cannot export at any opset
+#: (``aten::rms_norm`` has no symbolic function there, even where ONNX has a
+#: native ``RMSNormalization``). Extend this tuple when another such op is found.
+_LEGACY_UNSUPPORTED = tuple(t for t in (getattr(nn, "RMSNorm", None),) if t is not None)
+
+
+def _needs_dynamo(module: nn.Module) -> bool:
+    """Whether ``module`` contains ops the legacy exporter cannot handle.
+
+    Detects :data:`_LEGACY_UNSUPPORTED` module instances (``nn.RMSNorm``, used by
+    ``JetConditioner`` and ``TransformerAutoregressive`` with ``qk_norm=True``).
+    A direct call of ``F.rms_norm`` outside such a module is not detected; pass
+    ``dynamo=True`` for those.
+    """
+    return any(isinstance(m, _LEGACY_UNSUPPORTED) for m in module.modules())
+
+
+class _DropMissingPackageWarnings(logging.Filter):
+    """Drops the exporter's "<package> is not installed. Skipping ..." warnings."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return "is not installed" not in record.getMessage()
+
+
+_REGISTRY_FILTER = _DropMissingPackageWarnings()
+
+
 class _Wrapper(nn.Module):
     def __init__(self, flow: nn.Module, mode: str, with_context: bool, freeze_linear: bool = False):
         super().__init__()
@@ -48,8 +89,9 @@ class _Wrapper(nn.Module):
         self.with_context = with_context
         # Optionally replace the channel-linear layers by frozen matrices (their
         # parametrizations use triangular solves / matrix exponentials / inverses
-        # that ONNX cannot express, at least in the inverse direction).
-        self.bijection = _freeze_linear(flow.bijection) if freeze_linear else flow.bijection
+        # that ONNX cannot express, at least in the inverse direction), and the
+        # Cayley-parameterized LipschitzMLP conditioners by solve-free snapshots.
+        self.bijection = _freeze(flow.bijection) if freeze_linear else flow.bijection
 
     def _ctx(self, t: Tensor, context: Optional[Tensor]) -> Optional[Tensor]:
         if self.flow.context_dim == 0:
@@ -68,11 +110,12 @@ class _Wrapper(nn.Module):
         return self.bijection.inverse(t, ctx)
 
 
-def _freeze_linear(bijection: nn.Module) -> nn.Module:
+def _freeze(bijection: nn.Module) -> nn.Module:
     from cjd_flows.bijections.linear import merge_linear
+    from cjd_flows.conditioners import freeze_conditioners
 
     with torch.no_grad():
-        return merge_linear(bijection, min_group=1)
+        return freeze_conditioners(merge_linear(bijection, min_group=1))
 
 
 def export_module(
@@ -85,12 +128,16 @@ def export_module(
         mode: one of :data:`MODES`.
         with_context: add a ``context`` input (default: iff ``flow.context_dim > 0``).
         freeze_linear: replace (runs of) channel-linear layers by frozen
-            :class:`~cjd_flows.bijections.AffineFromMatrix` layers (see :func:`to_onnx`).
+            :class:`~cjd_flows.bijections.AffineFromMatrix` layers and
+            :class:`~cjd_flows.conditioners.LipschitzMLP` conditioners by frozen
+            snapshots (see :func:`to_onnx`).
     """
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}")
     if with_context is None:
         with_context = getattr(flow, "context_dim", 0) > 0
+    if mode == "log_prob" and hasattr(flow, "_warn_if_likelihood_not_fitted"):
+        flow._warn_if_likelihood_not_fitted(stacklevel=3)  # the export bypasses Flow.log_prob
     return _Wrapper(flow, mode, bool(with_context), freeze_linear=freeze_linear).eval()
 
 
@@ -128,14 +175,24 @@ def to_onnx(
             ``True`` iff ``flow.context_dim > 0``).
         example: optional example input (shape ``(B, *event_shape)``, or
             ``(B, *latent_shape)`` for ``"sample"``/``"inverse"``).
-        dynamo: force the exporter (``None``: legacy TorchScript exporter if
-            available, else dynamo).
+        dynamo: force the exporter (``None``: automatic). Automatic: dynamo
+            directly if the model contains ops the legacy exporter cannot
+            export at any opset (``nn.RMSNorm``, see
+            ``_LEGACY_UNSUPPORTED``), so no noisy failed attempt happens;
+            otherwise the legacy TorchScript exporter if available, with
+            dynamo as fallback. If both fail a ``RuntimeError`` names both
+            (truncated) errors, the full legacy error stays reachable as
+            ``__cause__.__context__``. ``True``/``False`` use only that exporter.
         freeze_linear: export the channel-linear layers (LU, orthogonal,
             Householder, ActNorm, ...) as frozen matrices via
             :func:`~cjd_flows.bijections.merge_linear` (consecutive ones are
             merged). Required for parametrizations that ONNX cannot express,
             e.g. the triangular solves of ``LULinear.inverse`` or the Cayley
-            map of ``OrthogonalLinear``.
+            map of ``OrthogonalLinear``. Also replaces every
+            :class:`~cjd_flows.conditioners.LipschitzMLP` conditioner (whose
+            sandwich layers solve linear systems at every call) by its
+            solve-free :meth:`~cjd_flows.conditioners.LipschitzMLP.freeze`
+            snapshot, on a copy; ``flow`` itself is not modified.
 
     Returns:
         The path of the written file.
@@ -175,9 +232,15 @@ def to_onnx(
         if dynamic_batch:
             b = torch.export.Dim("batch", min=1)
             shapes = tuple({0: b} for _ in args)
+        # verbose=False silences the exporter's progress lines (no output capture needed)
+        kw = {"verbose": False} if "verbose" in export_sig else {}
+        # the exporter warns once per missing optional package (torchvision ops) while
+        # it builds its registry; those warnings are irrelevant for flows
+        # (a filter, not a level change: idempotent, nothing to restore, thread-safe)
+        logging.getLogger("torch.onnx._internal.exporter._registration").addFilter(_REGISTRY_FILTER)
         torch.onnx.export(
             wrapper, args, str(path), input_names=input_names, output_names=[out_name],
-            dynamic_shapes=shapes, opset_version=opset, dynamo=True,
+            dynamic_shapes=shapes, opset_version=opset, dynamo=True, **kw,
         )
 
     was_training = flow.training
@@ -188,14 +251,22 @@ def to_onnx(
                 via_dynamo()
             elif dynamo is False or not has_flag:
                 legacy()
+            elif _needs_dynamo(wrapper):
+                # ops the legacy exporter fails on (and dumps its graph for): skip it
+                via_dynamo()
             else:
+                # Automatic choice: legacy first, dynamo as fallback.
                 try:
                     legacy()
-                except Exception as e:  # legacy exporter unavailable/failed -> dynamo
+                except Exception as err1:
                     try:
                         via_dynamo()
-                    except Exception as e2:
-                        raise RuntimeError(f"ONNX export failed (legacy: {e!r}; dynamo: {e2!r})") from e2
+                    except Exception as err2:
+                        raise RuntimeError(
+                            "ONNX export failed with both exporters "
+                            f"(legacy: {_short(err1)}; dynamo: {_short(err2)}); "
+                            "the full legacy error is the __context__ of the cause"
+                        ) from err2
         return path
     finally:
         flow.train(was_training)

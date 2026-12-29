@@ -18,8 +18,39 @@ Scores (:func:`anomaly_scores`):
   radially decreasing bases this is the probability mass of the highest
   density region whose boundary passes through ``x`` (an HDR p-value is
   ``1 − hdr``).
+* ``hdr_tail`` -- ``−log(1 − F_R(r)) = −log P(R ≥ r)``, the negative log HDR
+  p-value, computed directly as an upper tail in log space and in float64
+  (``base.norm.log_sf``; ``log Q(d/2, r²/2)`` for StandardNormal). It is
+  strictly increasing in ``r`` wherever the norm density is positive and
+  ``F_R(r)`` is above the float64 underflow (``≈ 1e-300``; below the median
+  it is ``−log1p(−F_R)`` from the CDF's prefix sums), so it ranks like
+  ``latent_norm``, and stays finite far into the tail. Exception: for a
+  :class:`~cjd_flows.radial.norms.KhinchineNorm` base ``log_sf`` comes from an
+  adaptive quadrature accurate to about ``1e-14`` (relative); on plateaus of
+  its mixing law, where neighbouring radii differ by less, the score is
+  increasing only up to that tolerance, so radii closer than that may be
+  ranked in reverse (where the quadrature does not converge it warns). A NaN latent norm
+  gives NaN (the metrics then raise), ``r = inf`` gives ``+inf``. A
+  :class:`~cjd_flows.radial.recalibration.TabulatedNorm` without a tail
+  returns a finite tie-breaking surrogate beyond its last knot (see its
+  ``log_sf_log_radius``).
 
-Metrics: :func:`auroc`, :func:`aupr`, :func:`fpr_at_tpr` in pure torch.
+Why ``hdr`` saturates in high dimension (issue #107). The latent norm of a
+``d``-dimensional base concentrates on a thin shell of width ``O(1)`` around
+``sqrt(d)`` (for a Gaussian base), so a moderate excess radius already pushes
+``F_R(r)`` to within the float64 resolution of ``1``. For ``d = 784`` the chi
+CDF is ``1 − 1.1e-16`` at ``r = 34`` and exactly ``1.0`` from ``r ≈ 36`` on,
+whereas the typical radius is ``28``. Anomalies, which tend to have large
+latent norms, then all get the same score ``1.0`` and the ties collapse the
+AUROC. Use ``hdr_tail`` (or ``latent_norm``) in high dimension; ``hdr`` keeps
+its meaning as the probability mass of the HDR through ``x`` and stays in
+``[0, 1]``. ``hdr_tail`` is ``float64`` also for float32 flows. Norm laws
+without ``log_sf`` (duck-typed bases) fall back to ``−log1p(−cdf)``, which
+saturates like ``hdr``.
+
+Metrics: :func:`auroc`, :func:`aupr`, :func:`fpr_at_tpr` in pure torch, and
+:func:`fdr_power` (false discovery proportion and power of a rejection set,
+for the conformal outlier test of :mod:`cjd_flows.conformal`).
 """
 
 from __future__ import annotations
@@ -31,9 +62,12 @@ import torch
 from torch import Tensor, nn
 from torch.utils.data import DataLoader, Dataset
 
-from cjd_flows.core import StandardNormal
+from cjd_flows.conformal import _base_center, _base_p
+from cjd_flows.core import StandardNormal, check_likelihood_fitted, likelihood_is_fitted
+from cjd_flows.radial._numerics import log_gammaincc
+from cjd_flows.radial.geometry import lp_norm
 
-ALL_KINDS = ("nll", "latent_norm", "typicality", "hdr")
+ALL_KINDS = ("nll", "latent_norm", "typicality", "hdr", "hdr_tail")
 DataLike = Union[Tensor, Dataset, DataLoader]
 
 
@@ -117,16 +151,31 @@ def _chi_cdf(r: Tensor, d: int) -> Tensor:
     return torch.special.gammainc(torch.full_like(r, d / 2.0), r**2 / 2)
 
 
-def _radial_fns(base: nn.Module) -> Tuple[Optional[Callable], Optional[Callable]]:
-    """``(log_prob_R, cdf_R)`` of the base's radial (norm) distribution if available."""
+def _chi_log_sf(r: Tensor, d: int) -> Tensor:
+    """``log P(R >= r)`` of ``chi(d)``: ``log Q(d/2, r²/2)`` in float64, finite in the far tail."""
+    r = r.double()
+    return log_gammaincc(torch.full_like(r, d / 2.0), r**2 / 2)
+
+
+def _log_sf_from_cdf(cdf: Callable[[Tensor], Tensor]) -> Callable[[Tensor], Tensor]:
+    """Fallback ``log1p(-cdf)`` for duck-typed norm laws without ``log_sf`` (saturates)."""
+    return lambda r: torch.log1p(-cdf(r).double().clamp(0.0, 1.0))
+
+
+def _radial_fns(base: nn.Module) -> Tuple[Optional[Callable], Optional[Callable], Optional[Callable]]:
+    """``(log_prob_R, cdf_R, log_sf_R)`` of the base's radial (norm) distribution if available."""
     norm = getattr(base, "norm", None)
     if norm is not None and callable(getattr(norm, "log_prob", None)) and not isinstance(norm, (int, float)):
         cdf = getattr(norm, "cdf", None)
-        return norm.log_prob, (cdf if callable(cdf) else None)
+        cdf = cdf if callable(cdf) else None
+        log_sf = getattr(norm, "log_sf", None)
+        if not callable(log_sf):
+            log_sf = _log_sf_from_cdf(cdf) if cdf is not None else None
+        return norm.log_prob, cdf, log_sf
     if isinstance(base, StandardNormal):
         d = base.dim
-        return (lambda r: _chi_log_prob(r, d)), (lambda r: _chi_cdf(r, d))
-    return None, None
+        return (lambda r: _chi_log_prob(r, d)), (lambda r: _chi_cdf(r, d)), (lambda r: _chi_log_sf(r, d))
+    return None, None, None
 
 
 # ------------------------------------------------------------ typicality
@@ -175,13 +224,27 @@ def anomaly_scores(
     context: Optional[Tensor] = None,
     reference: Optional[TypicalityScorer] = None,
     device: Optional[Union[str, torch.device]] = None,
+    allow_unfitted_likelihood: bool = False,
+    p: Optional[float] = None,
+    center: Optional[Tensor] = None,
 ) -> Dict[str, Tensor]:
     """Computes anomaly scores (higher = more anomalous) batch-wise.
+
+    ``nll``, ``typicality``, ``hdr`` and ``hdr_tail`` depend on the fitted
+    base density. For
+    a flow whose likelihood was not fitted (e.g. after
+    :func:`cjd_flows.oneclass.fit_minimal_volume`, see
+    :func:`cjd_flows.core.likelihood_is_fitted`) ``kinds=None`` computes only
+    ``latent_norm``, and requesting one of the others raises ``ValueError``
+    unless ``allow_unfitted_likelihood=True`` or the base was refitted with
+    :func:`cjd_flows.oneclass.refit_base`.
 
     Args:
         flow: a :class:`~cjd_flows.core.Flow`.
         x: tensor, dataset (``x`` or ``(x, y)`` items) or DataLoader.
-        kinds: subset of ``("nll", "latent_norm", "typicality", "hdr")``.
+        kinds: subset of ``("nll", "latent_norm", "typicality", "hdr",
+            "hdr_tail")`` (see the module docstring; prefer ``hdr_tail`` to
+            ``hdr`` in high dimension, where ``hdr`` saturates at ``1``).
             ``None`` computes every score that is available for this flow;
             explicitly requested but unavailable scores raise ``ValueError``.
         batch_size: evaluation batch size.
@@ -189,19 +252,38 @@ def anomaly_scores(
         reference: fitted :class:`TypicalityScorer`, used for ``typicality``
             if the base has no radial norm distribution.
         device: evaluation device (default: the flow's device).
+        allow_unfitted_likelihood: compute ``nll``/``typicality``/``hdr``/
+            ``hdr_tail`` also for a flow whose likelihood was not fitted (see
+            above).
+        p, center: geometry of the ``latent_norm`` score,
+            ``||f(x) - center||_p``, e.g. the ``p``/``center`` a flow was
+            trained with by :func:`cjd_flows.oneclass.fit_minimal_volume`.
+            ``None`` (default): the base's geometry (see
+            :func:`latent_norm`); if only one is given, the other comes from
+            the base as in :class:`~cjd_flows.conformal.ConformalRegion`.
+            ``typicality``, ``hdr`` and ``hdr_tail`` evaluate the base's
+            radial law and always use the base's geometry.
 
     Returns:
-        ``{kind: (N,) tensor}`` on CPU.
+        ``{kind: (N,) tensor}`` on CPU; ``hdr_tail`` is float64, the others
+        have the flow's dtype.
+
+    Raises:
+        ValueError: for unknown or unavailable kinds, or for likelihood-based
+            kinds of a flow whose likelihood was not fitted (see above).
     """
     base = flow.base
-    lp_r, cdf_r = _radial_fns(base)
+    lp_r, cdf_r, log_sf_r = _radial_fns(base)
+    fitted = allow_unfitted_likelihood or likelihood_is_fitted(flow)
     available = {"nll", "latent_norm"}
     if lp_r is not None or reference is not None:
         available.add("typicality")
     if cdf_r is not None:
         available.add("hdr")
+    if log_sf_r is not None:
+        available.add("hdr_tail")
     if kinds is None:
-        kinds = [k for k in ALL_KINDS if k in available]
+        kinds = [k for k in ALL_KINDS if k in available and (fitted or k == "latent_norm")]
     else:
         kinds = list(kinds)
         for k in kinds:
@@ -212,6 +294,12 @@ def anomaly_scores(
                     f"score {k!r} is not available: the base has no radial norm distribution"
                     + (" and no TypicalityScorer reference was given" if k == "typicality" else "")
                 )
+        if any(k != "latent_norm" for k in kinds):
+            check_likelihood_fitted(flow, f"anomaly_scores(kinds={tuple(kinds)})", allow_unfitted_likelihood)
+
+    custom_geometry = p is not None or center is not None
+    if custom_geometry:
+        p = _base_p(flow, p)  # falls back to the base's p
 
     def fn(f, xb):
         out: Dict[str, Tensor] = {}
@@ -220,14 +308,21 @@ def anomaly_scores(
         if "nll" in kinds:
             out["nll"] = nll
         r = None
-        if any(k in kinds for k in ("latent_norm", "typicality", "hdr")):
+        if any(k in kinds for k in ("typicality", "hdr", "hdr_tail")) or ("latent_norm" in kinds and not custom_geometry):
             r = latent_norm(f.base, z)
         if "latent_norm" in kinds:
-            out["latent_norm"] = r
+            if custom_geometry:
+                c = _base_center(f, center, z)
+                out["latent_norm"] = lp_norm(z - c, p, len(f.latent_shape))
+            else:
+                out["latent_norm"] = r
         if "typicality" in kinds:
             out["typicality"] = -lp_r(r).to(nll.dtype) if lp_r is not None else reference.score_from_nll(nll)  # type: ignore[union-attr]
         if "hdr" in kinds:
             out["hdr"] = cdf_r(r).to(nll.dtype)  # type: ignore[misc]
+        if "hdr_tail" in kinds:
+            # float64 on purpose: the tail values must resolve the ranking of nearby radii
+            out["hdr_tail"] = -log_sf_r(r).to(torch.float64)  # type: ignore[misc]
         return out
 
     res = batched_apply(flow, x, fn, batch_size, device)
@@ -300,6 +395,44 @@ def fpr_at_tpr(scores_in: Tensor, scores_out: Tensor, tpr: float = 0.95) -> floa
     return float(fp[idx] / s_in.numel())
 
 
+def fdr_power(reject: Tensor, is_outlier: Tensor) -> Dict[str, float]:
+    """False discovery proportion and power of a set of rejections (outliers = positives).
+
+    For multiple-testing protocols such as
+    :func:`cjd_flows.conformal.conformal_outlier_test` (Bates et al.,
+    "Testing for outliers with conformal p-values", Annals of Statistics
+    2023, arXiv:2104.08279). The FDR is the expectation of ``fdp`` over
+    repeated draws; average ``fdp`` over replications to estimate it.
+
+    Args:
+        reject: boolean mask of flagged points, any shape.
+        is_outlier: boolean ground truth with the same shape.
+
+    Returns:
+        ``{"fdp", "power", "n_rejected"}`` with
+        ``fdp = #(reject & ~is_outlier) / max(1, #reject)`` (0 without
+        rejections) and ``power = #(reject & is_outlier) / #is_outlier``
+        (``nan`` if there are no outliers, because the power is undefined).
+    """
+    r = torch.as_tensor(reject).detach()
+    o = torch.as_tensor(is_outlier).detach()
+    if r.shape != o.shape:
+        raise ValueError(f"reject and is_outlier must have the same shape, got {tuple(r.shape)} and {tuple(o.shape)}")
+    for name, t in (("reject", r), ("is_outlier", o)):
+        if t.dtype != torch.bool and bool(((t != 0) & (t != 1)).any()):
+            raise ValueError(f"{name} must be boolean (or 0/1)")
+    r, o = r.bool().flatten().cpu(), o.bool().flatten().cpu()
+    n_rej = int(r.sum())
+    n_out = int(o.sum())
+    false = int((r & ~o).sum())
+    true = n_rej - false
+    return {
+        "fdp": false / max(1, n_rej),
+        "power": true / n_out if n_out else math.nan,
+        "n_rejected": float(n_rej),
+    }
+
+
 def detection_metrics(scores_in: Tensor, scores_out: Tensor, tpr: float = 0.95) -> Dict[str, float]:
     """``{"auroc", "aupr", "fpr@95"}`` (key uses ``round(100 * tpr)``)."""
     return {
@@ -324,20 +457,28 @@ def one_class_protocol(
     For every class ``c``: ``train, test_in, test_out = get_data(c)``, a fresh
     flow ``make_flow(c)`` is trained with ``train_fn(flow, train, **fit_kwargs)``
     (default :func:`cjd_flows.train.fit`) and scored on ``test_in`` (normal)
-    and ``test_out`` (anomalous).
+    and ``test_out`` (anomalous). With
+    ``train_fn=cjd_flows.oneclass.fit_minimal_volume`` use
+    ``kinds=("latent_norm",)`` (or ``None``): likelihood-based kinds raise
+    ``ValueError`` for such flows, see :func:`anomaly_scores`. A ``p`` or
+    ``center`` in ``fit_kwargs`` (the training geometry of
+    ``fit_minimal_volume``) is also used for the ``latent_norm`` score.
 
     Returns:
         ``{c: {kind: {"auroc", "aupr", "fpr@95"}}}``.
     """
     if train_fn is None:
         from cjd_flows.train import fit as train_fn  # type: ignore[no-redef]
+    fit_kwargs = dict(fit_kwargs or {})
+    # the training geometry of fit_minimal_volume(p=..., center=...) is also the scoring geometry
+    geometry = {k: fit_kwargs[k] for k in ("p", "center") if fit_kwargs.get(k) is not None}
     results: Dict[Any, Dict[str, Dict[str, float]]] = {}
     for c in classes:
         train, test_in, test_out = get_data(c)
         flow = make_flow(c)
-        train_fn(flow, train, **(fit_kwargs or {}))
-        s_in = anomaly_scores(flow, test_in, kinds, batch_size)
-        s_out = anomaly_scores(flow, test_out, kinds, batch_size)
+        train_fn(flow, train, **fit_kwargs)
+        s_in = anomaly_scores(flow, test_in, kinds, batch_size, **geometry)
+        s_out = anomaly_scores(flow, test_out, kinds, batch_size, **geometry)
         results[c] = {k: detection_metrics(s_in[k], s_out[k]) for k in s_in}
     return results
 
@@ -350,6 +491,7 @@ __all__ = [
     "auroc",
     "batched_apply",
     "detection_metrics",
+    "fdr_power",
     "fpr_at_tpr",
     "latent_norm",
     "one_class_protocol",

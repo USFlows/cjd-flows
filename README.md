@@ -18,7 +18,8 @@ A constant determinant gives three things:
   ill-conditioned shear.)
 
 The library's main ingredient is the **learnable radial base distribution** of
-VeriFlow, first presented at AISoLA 2023 (Abu Zaid, Diekmann, Neider): an
+VeriFlow, first presented at AISoLA 2023 (Abu Zaid, Diekmann, Neider) and
+first published in full at AAAI 2026 (Abu Zaid, Neider, Yalciner): an
 Lp-radial base whose 1-D norm distribution is learned jointly with the flow. A
 uniformly scaling flow changes the density values of its base only by one
 global factor (its constant Jacobian determinant), so with a fixed base its
@@ -80,9 +81,22 @@ flow = VeriFlow((1, 10, 10))           # ReLU conditioners, adjoint LU blocks, m
 assert flow.is_piecewise_affine()
 ```
 
+A TarFlow-like transformer flow (patchify, causal-transformer autoregressive
+layers with alternating direction, volume-preserving per-token scales, radial
+base) is available as `TransformerFlow`; train it with Gaussian noise as TarFlow
+does (see `examples/transformer_flow.py`):
+
+```python
+from cjd_flows import TransformerFlow, fit
+from cjd_flows.train import NoiseAugmentation
+
+flow = TransformerFlow((3, 32, 32), patch_size=4, blocks=4, embed_dim=128, depth=2)
+fit(flow, images, noise=NoiseAugmentation("gaussian", sigma=0.05))
+```
+
 ### Saving and loading
 
-Flows built with `USFlow` / `VeriFlow` remember their builder arguments, so a
+Flows built with `USFlow` / `VeriFlow` / `TransformerFlow` remember their builder arguments, so a
 saved file is enough to rebuild them:
 
 ```python
@@ -111,16 +125,45 @@ your own architecture are loaded into a model you construct:
 
 ### Building blocks (`cjd_flows.bijections`)
 
+#### Coupling layers
+
+Half of the coordinates are shifted (or scaled) by a conditioner that sees
+the other half; forward and inverse are one pass each.
+
 | Block | Determinant | Piecewise affine* | Notes |
 |---|---|---|---|
 | `SplitAdditiveCoupling` | 1 | ✓ | NICE/Jet-style split (channel, checkerboard, row/col, random) |
 | `MaskedAdditiveCoupling` | 1 | ✓ | Masked formulation of the original USFlows |
 | `GINCoupling` | 1 | ✗ | Affine coupling with zero-sum, bounded log-scale (Sorrenson et al. 2020) |
+
+#### Autoregressive layers
+
+Each coordinate (or token) is transformed given the previous ones: more
+expressive than coupling, but the inverse is sequential unless stated
+otherwise.
+
+| Block | Determinant | Piecewise affine* | Notes |
+|---|---|---|---|
 | `ShiftAutoregressive` | 1 | ✓ | MADE shifts: more expressive than coupling; inverse is sequential |
 | `MaskedConvAutoregressive` | 1 | ✓ | PixelCNN-style shift layer (experimental) |
-| `TransformerAutoregressive` | 1 | ✗ | Causal transformer over tokens (TarFlow-style); shift or zero-sum scale + shift; KV-cached inverse |
+| `TransformerAutoregressive` | 1 | ✗ | Causal transformer over tokens (TarFlow-style); shift or zero-sum scale + shift; KV-cached inverse, or parallel GS-Jacobi sampling (`transformer_inverse`) |
+
+#### Mixing layers
+
+Invertible linear maps that mix channels between the nonlinear layers.
+
+| Block | Determinant | Piecewise affine* | Notes |
+|---|---|---|---|
 | `LULinear` | free / 1 (`unit_det=True`) | ✓ | One-star (1×1) channel mixing; log-normal prior on the diagonal |
+| `CirculantDiagonalLinear` | free / 1 (`unit_det=True`) | ✓ | Diagonal and circulant factors (CDFlow, Feng and Liao 2025); `O(mC)` parameters, FFT forward/inverse, certified condition-number bound |
 | `HouseholderLinear`, `OrthogonalLinear` (Cayley / exp) | ±1 | ✓ | Isometric mixing, condition number 1 |
+
+#### Scaling, shifts and reshapes
+
+Helper layers for normalization, the global scale and changes of shape.
+
+| Block | Determinant | Piecewise affine* | Notes |
+|---|---|---|---|
 | `ActNorm` | free / 1 (`zero_sum=True`) | ✓ | Data-dependent initialization |
 | `GlobalScale` | `s^D` | ✓ | The single "uniform scaling" parameter |
 | `Shift` | 1 | ✓ | Per-coordinate bias, initialized to centre the latents of the first batch |
@@ -136,7 +179,12 @@ optionally use spectral normalization. For `MLP` and ungated `ConvNet`
 conditioners without normalization layers, `lipschitz_upper_bound` gives an
 upper bound `L` on the conditioner's Lipschitz constant (evaluation mode), and
 hence bi-Lipschitz bounds `1 + L` for additive couplings; `MADE` and
-`JetConditioner` are not supported.
+`JetConditioner` are not supported. `LipschitzMLP` (sandwich layers, Wang and
+Manchester, ICML 2023) is `gamma`-Lipschitz by construction for all parameter
+values, so additive couplings built on it are certified `(1 + gamma)`-bi-Lipschitz;
+`to_sequential()` builds an equivalent solve-free stack (piecewise affine
+with ReLU) for verification, and `to_onnx` exports such flows through
+solve-free snapshots.
 
 ### Base distributions (`cjd_flows.radial`)
 
@@ -201,6 +249,8 @@ well the latents of a trained flow match the radial structure of its base:
 
 - norm-distribution diagnostics (KS, Wasserstein, PP/QQ/KDE),
 - radiality diagnostics (sign symmetry and simplex-uniformity tests),
+- directional uniformity in any dimension (Rayleigh and Bingham tests with
+  effect sizes) and a combined spherical-symmetry test (`test_spherical_symmetry`),
 - calibration-oriented latent-space analysis,
 - fine-grained mismatch diagnostics that help distinguish over- vs. under-approximation of density level sets.
 
@@ -223,7 +273,8 @@ It works with v1 flows (radial or Gaussian base) and with the 0.9 flows.
   bits/dim utilities in `cjd_flows.data.preprocess`. Affine preprocessing keeps
   the constant determinant; logit preprocessing does not.
 * **Anomaly / OOD detection**: `cjd_flows.scores.anomaly_scores` returns NLL,
-  latent norm, typicality `−log p_R(‖z‖)` and the HDR p-value, together with
+  latent norm, typicality `−log p_R(‖z‖)`, the HDR p-value and its negative
+  log `hdr_tail` (which, unlike `hdr`, does not saturate in high dimension), together with
   AUROC, AUPR and FPR@95 metrics. Uniformly scaling flows for one-class
   classification are studied in Abu Zaid et al. (2025),
   [arXiv:2510.09452](https://arxiv.org/abs/2510.09452).
@@ -236,6 +287,20 @@ It works with v1 flows (radial or Gaussian base) and with the 0.9 flows.
   distribution-free coverage guarantee (marginal, or PAC with `delta`), exact
   volume and uniform sampling, plus conformal p-values with a guaranteed
   false-alarm rate (CONTRA, [arXiv:2605.08561](https://arxiv.org/abs/2605.08561)).
+  `conformal_outlier_test` tests many points at once with false-discovery-rate
+  control (Benjamini-Hochberg on marginal or calibration-conditional conformal
+  p-values, Bates et al., Annals of Statistics 2023); its rejection set is the
+  complement of one latent ball. `cjd_flows.conformal_cond` adds
+  context-dependent regions (super-level-set regression,
+  [arXiv:2605.06210](https://arxiv.org/abs/2605.06210)) with exact volume.
+* **One-class training**: `cjd_flows.oneclass.fit_minimal_volume` trains a flow
+  for the minimal-volume region of the OneFlow objective (Maziarka et al., TPAMI
+  2022), whose volume is exact for a constant determinant; `refit_base` refits
+  the base's norm law afterwards if likelihoods are needed.
+* **Latent calibration**: `cjd_flows.radial.latent_ece` measures the latent
+  calibration error, and `recalibrate_flow` replaces the norm law by a
+  `TabulatedNorm` fitted on held-out data without changing the bijection (Dheur
+  and Ben Taieb, NeurIPS 2025).
 
 ## Benchmarks
 
@@ -265,7 +330,7 @@ repositories; the last state of the framework is tagged
 
 If you use this library, please cite the VeriFlow paper:
 
-> Zaid, F. A., Neider, D., and Yalciner, M. (2026). VeriFlow: Modeling Distributions for Neural Network Verification. *Proceedings of the AAAI Conference on Artificial Intelligence*, 40(33), 28050-28058. https://doi.org/10.1609/aaai.v40i33.40030
+> Abu Zaid, F., Neider, D., and Yalciner, M. (2026). VeriFlow: Modeling Distributions for Neural Network Verification. *Proceedings of the AAAI Conference on Artificial Intelligence*, 40(33), 28050-28058. https://doi.org/10.1609/aaai.v40i33.40030
 
 For uniformly scaling flows in anomaly detection and one-class classification,
 please also cite:
@@ -281,9 +346,9 @@ GitHub citation support and downloadable formats:
 <summary>BibTeX</summary>
 
 ```bibtex
-@article{Zaid_Neider_Yalciner_2026,
+@article{AbuZaid_Neider_Yalciner_2026,
   title   = {VeriFlow: Modeling Distributions for Neural Network Verification},
-  author  = {Zaid, Faried Abu and Neider, Daniel and Yal{\c{c}}iner, Mustafa},
+  author  = {Abu Zaid, Faried and Neider, Daniel and Yal{\c{c}}iner, Mustafa},
   journal = {Proceedings of the AAAI Conference on Artificial Intelligence},
   volume  = {40},
   number  = {33},

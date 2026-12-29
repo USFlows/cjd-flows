@@ -14,16 +14,23 @@ The legacy pyro-based API (``cjd_flows.flows``, ``cjd_flows.transforms``,
 """
 
 from cjd_flows import bijections, conditioners, radial
-from cjd_flows.core import BaseDistribution, Bijection, Chain, Flow, StandardNormal
+from cjd_flows.core import (
+    BaseDistribution,
+    Bijection,
+    Chain,
+    Flow,
+    LikelihoodNotFittedWarning,
+    StandardNormal,
+)
 from cjd_flows.io import load, save
-from cjd_flows.models import USFlow, VeriFlow, make_base
+from cjd_flows.models import TransformerFlow, USFlow, VeriFlow, make_base
 from cjd_flows.radial import RadialBase, RadialMixture
 from cjd_flows.train import fit
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 __all__ = [
-    "Bijection", "Chain", "Flow", "BaseDistribution", "StandardNormal",
-    "RadialBase", "RadialMixture", "USFlow", "VeriFlow", "make_base", "fit", "save", "load",
+    "Bijection", "Chain", "Flow", "BaseDistribution", "StandardNormal", "LikelihoodNotFittedWarning",
+    "RadialBase", "RadialMixture", "USFlow", "VeriFlow", "TransformerFlow", "make_base", "fit", "save", "load",
     "bijections", "conditioners", "radial", "__version__",
 ]

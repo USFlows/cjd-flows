@@ -4,6 +4,7 @@ from cjd_flows.bijections.autoregressive import (
     MaskedConvAutoregressive,
     ShiftAutoregressive,
     TransformerAutoregressive,
+    transformer_inverse,
 )
 from cjd_flows.bijections.coupling import (
     GINCoupling,
@@ -18,6 +19,7 @@ from cjd_flows.bijections.linear import (
     ActNorm,
     AffineFromMatrix,
     ChannelLinear,
+    CirculantDiagonalLinear,
     FixedOrthogonal,
     GlobalScale,
     HouseholderLinear,
@@ -36,7 +38,8 @@ __all__ = [
     "MaskedAdditiveCoupling", "SplitAdditiveCoupling", "GINCoupling",
     "checkerboard_mask", "channel_mask", "random_mask", "split_indices",
     "ShiftAutoregressive", "MaskedConvAutoregressive", "TransformerAutoregressive",
-    "ChannelLinear", "LULinear", "HouseholderLinear", "OrthogonalLinear", "ActNorm",
+    "transformer_inverse",
+    "ChannelLinear", "LULinear", "HouseholderLinear", "OrthogonalLinear", "CirculantDiagonalLinear", "ActNorm",
     "GlobalScale", "Shift", "Permutation", "Reverse", "FixedOrthogonal", "AffineFromMatrix", "merge_linear",
     "Squeeze", "HaarWavelet", "Patchify", "Reshape", "Flatten",
 ]

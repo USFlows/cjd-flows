@@ -30,13 +30,88 @@ Conventions
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import math
-from typing import Iterable, Optional, Sequence, Tuple, Union
+import warnings
+from typing import Iterable, Iterator, Optional, Sequence, Tuple, Union
 
 import torch
 from torch import Tensor, nn
 
 ShapeLike = Union[int, Sequence[int], torch.Size]
+
+#: Training objective of a flow trained by maximum likelihood / MAP (the default).
+OBJECTIVE_MLE = "mle"
+#: Training objective set by :func:`cjd_flows.oneclass.fit_minimal_volume`.
+OBJECTIVE_MINIMAL_VOLUME = "minimal_volume"
+#: Suffix appended by :func:`cjd_flows.oneclass.refit_base`.
+REFIT_BASE_SUFFIX = "+refit_base"
+
+
+class LikelihoodNotFittedWarning(UserWarning):
+    """The flow's absolute likelihood values were not fitted to data.
+
+    Emitted (once per flow instance) by :meth:`Flow.log_prob` for flows trained
+    with an objective other than maximum likelihood, e.g. the minimal-volume
+    objective of :func:`cjd_flows.oneclass.fit_minimal_volume`.
+    """
+
+
+_LIKELIHOOD_WARNING_SUPPRESSED: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "cjd_flows_likelihood_warning_suppressed", default=False
+)
+
+
+@contextlib.contextmanager
+def _suppress_likelihood_warning() -> Iterator[None]:
+    """Within this context, :class:`LikelihoodNotFittedWarning` is neither emitted nor counted.
+
+    Used by maximum-likelihood :func:`cjd_flows.train.fit`, which is the
+    procedure that fits the likelihood: its forward passes are no likelihood
+    *use*, and they must not consume the instance's single warning.
+    """
+    token = _LIKELIHOOD_WARNING_SUPPRESSED.set(True)
+    try:
+        yield
+    finally:
+        _LIKELIHOOD_WARNING_SUPPRESSED.reset(token)
+
+
+def likelihood_is_fitted(flow: nn.Module) -> bool:
+    """Whether the absolute log-likelihood values of ``flow`` were fitted to data.
+
+    True for flows trained by maximum likelihood (``objective == "mle"``, the
+    default, also for modules without an ``objective`` attribute) and for
+    flows whose base was refitted afterwards by
+    :func:`cjd_flows.oneclass.refit_base` (``objective`` ending in
+    ``"+refit_base"``).
+    """
+    objective = str(getattr(flow, "objective", OBJECTIVE_MLE))
+    return objective == OBJECTIVE_MLE or objective.endswith(REFIT_BASE_SUFFIX)
+
+
+def check_likelihood_fitted(flow: nn.Module, what: str, allow_unfitted_likelihood: bool = False) -> None:
+    """Raises ``ValueError`` if ``what`` would report absolute likelihoods of an unfitted flow.
+
+    Args:
+        flow: the flow to check.
+        what: name of the calling report, used in the message.
+        allow_unfitted_likelihood: explicit override; no check if ``True``.
+
+    Raises:
+        ValueError: if the flow's ``objective`` is not maximum likelihood and
+            its base was not refitted with :func:`cjd_flows.oneclass.refit_base`.
+    """
+    if allow_unfitted_likelihood or likelihood_is_fitted(flow):
+        return
+    objective = getattr(flow, "objective", OBJECTIVE_MLE)
+    raise ValueError(
+        f"{what} reports absolute likelihoods, but this flow was trained with objective {objective!r}: "
+        "its density is valid and normalised, yet its absolute values were not fitted to the data, so "
+        "NLL, bits/dim and likelihood comparisons between models are not meaningful. Refit the base with "
+        "cjd_flows.oneclass.refit_base(flow, x_heldout) first, or pass allow_unfitted_likelihood=True."
+    )
 
 
 def as_shape(shape: ShapeLike) -> Tuple[int, ...]:
@@ -277,7 +352,35 @@ class Flow(nn.Module):
             does not declare its input shape but the bijection changes the shape.
 
     The model computes ``log p(x) = log p_Z(f(x)) + log|det J_f|``.
+
+    Attributes:
+        objective: the objective the flow was trained with: ``"mle"``
+            (maximum likelihood / MAP, the default), ``"minimal_volume"``
+            (:func:`cjd_flows.oneclass.fit_minimal_volume`) or
+            ``"minimal_volume+refit_base"`` (after
+            :func:`cjd_flows.oneclass.refit_base`). For an objective other
+            than maximum likelihood without a base refit, :meth:`log_prob`
+            emits a :class:`LikelihoodNotFittedWarning` once per instance and
+            assignment of ``objective`` (every assignment, e.g. by
+            :func:`~cjd_flows.oneclass.fit_minimal_volume` or
+            :func:`~cjd_flows.io.load`, re-arms the warning; a
+            ``copy.deepcopy`` warns once itself), and absolute-likelihood
+            reports such as :func:`cjd_flows.train.evaluate_nll` refuse to run.
+            :func:`cjd_flows.io.save` / :func:`~cjd_flows.io.load` persist it;
+            a plain ``state_dict`` does not.
     """
+
+    @property
+    def objective(self) -> str:
+        d = self.__dict__
+        # "objective" in the instance dict: a module pickled before this was a property
+        return d.get("_objective", d.get("objective", OBJECTIVE_MLE))
+
+    @objective.setter
+    def objective(self, value: str) -> None:
+        self.__dict__["_objective"] = value
+        # a new label (also the same one again, e.g. io.load of other weights) re-arms the warning
+        self.__dict__["_likelihood_warned_for"] = None
 
     def __init__(
         self,
@@ -353,12 +456,40 @@ class Flow(nn.Module):
         """Maps latents to data space, ``x = f^{-1}(z)``."""
         return self.bijection.inverse(z, self._context(context, z.shape[0], z))
 
+    def _warn_if_likelihood_not_fitted(self, stacklevel: int = 2) -> None:
+        """Emits :class:`LikelihoodNotFittedWarning` once per instance and objective if the likelihood was not fitted.
+
+        The emitted state is keyed by ``id(self)`` and the objective, so a
+        ``copy.deepcopy`` (which copies the instance dict) warns once itself,
+        and the :attr:`objective` setter re-arms it. Nothing is emitted or
+        recorded inside :func:`_suppress_likelihood_warning`.
+        """
+        if _LIKELIHOOD_WARNING_SUPPRESSED.get() or likelihood_is_fitted(self):
+            return
+        key = (id(self), self.objective)
+        if self.__dict__.get("_likelihood_warned_for") != key:
+            self.__dict__["_likelihood_warned_for"] = key
+            warnings.warn(
+                f"this flow was trained with objective {self.objective!r}, not by maximum likelihood. "
+                "Its density is still valid and normalised, and the ranking of points by latent norm is "
+                "the trained one; but the absolute log-likelihood values are not fitted to the data, so "
+                "NLL, bits/dim and likelihood comparisons between models are not meaningful. Use "
+                "cjd_flows.oneclass.refit_base(flow, x_heldout) to fit the base's norm distribution.",
+                LikelihoodNotFittedWarning,
+                stacklevel=stacklevel,
+            )
+
     def log_prob(self, x: Tensor, context: Optional[Tensor] = None) -> Tensor:
         """Exact log-density ``log p(x)`` of shape ``(B,)``.
 
         Inputs with more than one leading batch dimension are flattened and
         reshaped back.
+
+        Warns:
+            LikelihoodNotFittedWarning: once per instance if the flow was not
+                trained by maximum likelihood (see :attr:`objective`).
         """
+        self._warn_if_likelihood_not_fitted(stacklevel=3)
         n_event = len(self.event_shape)
         batch_shape = x.shape[: x.dim() - n_event]
         if len(batch_shape) != 1:
@@ -371,7 +502,11 @@ class Flow(nn.Module):
         return self.log_prob(x, context)
 
     def latent_log_prob(self, x: Tensor, context: Optional[Tensor] = None) -> Tensor:
-        """``log p_Z(f(x))`` -- equals ``log p(x)`` up to the constant ``log|det J_f|``."""
+        """``log p_Z(f(x))`` -- equals ``log p(x)`` up to the constant ``log|det J_f|``.
+
+        Warns like :meth:`log_prob` if the likelihood was not fitted.
+        """
+        self._warn_if_likelihood_not_fitted(stacklevel=3)
         return self.base.log_prob(self.transform(x, context))
 
     @torch.no_grad()

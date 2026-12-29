@@ -80,7 +80,8 @@ good it is in general.
 - Cite the original paper for every technique taken over, in the docstring and
   the PR.
 - The **learnable radial base distribution** is the contribution of VeriFlow
-  (Abu Zaid, Diekmann, Neider; AISoLA 2023). Draxler et al. (ICML 2024) are
+  (Abu Zaid, Diekmann, Neider; AISoLA 2023), first published in full at
+  AAAI 2026 (Abu Zaid, Neider, Yalciner). Cite both. Draxler et al. (ICML 2024) are
   cited only for the proof that volume-preserving flows with a fixed base are
   not universal, never for the learnable norm distribution.
 
@@ -96,8 +97,29 @@ good it is in general.
    (`.github/workflows/implement.yml`), which builds on `develop`, pushes the
    branch `agent/issue-<n>` and comments on the issue with a link that opens
    the pull request against `develop`. Maintainer comments on the issue are
-   passed to the agent and refine the proposal.
-4. **Merge:** always by a maintainer, into `develop`.
+   passed to the agent and refine the proposal. Before the branch is pushed,
+   an independent reviewer agent checks the change against
+   `.github/agent/review-checklist.md` and the paper, and the implementer
+   fixes what it finds; if the fixes changed code, the reviewer checks them
+   once more and the implementer gets one more fix session. The scout rates each proposal's complexity
+   (label `complexity:low|medium|high`, changeable before approval); `low`
+   is implemented by Sonnet, everything else by Opus.
+4. **Revision:** once the pull request is open, unresolved review threads (by
+   maintainers or Copilot) and maintainer comments are handed back to the
+   agent by removing and re-adding `agent-ready`. It continues on the PR
+   branch, adds a commit with a regression test per fix and answers every
+   finding on the PR. Resolve threads that should not be addressed. When a
+   review finds a new kind of mistake, add it to the review checklist.
+5. **Merge:** always by a maintainer, into `develop`.
+
+Agent safety: the agents never hold a write token and never run a command
+outside a sandbox. The implementation agent has no shell; it runs commands only through the
+MCP tool of `sbx` (`.github/agent/`), a bubblewrap sandbox without network, secrets, other
+processes or write access to `.git`; it is self-tested before every run and
+weekly. The scout has no shell at all: it writes proposals to files, and a
+separate job without the agent files them as issues. Changes to
+`.github/agent/` or the agent workflows need the same care as changes to
+secrets.
 
 ## Branches and releases
 
@@ -106,11 +128,22 @@ good it is in general.
   `CHANGELOG.md`.
 - `main` always equals the latest release. It only receives release merges
   from `develop`.
-- Releases are cut periodically (rolling, roughly weekly to monthly): on
-  `develop`, bump the version (`pyproject.toml`, `src/cjd_flows/__init__.py`,
-  `CITATION.cff`), run `uv lock` (the lock file records the version), and
-  turn "Unreleased" into the new version section; open a
-  pull request `develop` -> `main`; after the merge, tag `vX.Y.Z` on `main`.
-  The tag publishes to PyPI, and the push to `main` deploys the docs.
+- Releases are cut periodically (rolling, roughly weekly to monthly) in three
+  steps (`.github/workflows/prepare-release.yml`, `release.yml`, `publish.yml`):
+  1. Start **Prepare release** (Actions, optional version and notes). A release
+     agent turns "Unreleased" into the new version section, checks README and
+     docs and writes the announcement `docs/announcements/vX.Y.Z.md`; fixed
+     steps set the version (`pyproject.toml`, `src/cjd_flows/__init__.py`,
+     `CITATION.cff` with `date-released`, `uv.lock`) and push
+     `release/vX.Y.Z`. Open the PR from the link in the run summary, review,
+     merge into `develop`.
+  2. The merge posts a link on that PR for the PR `develop` -> `main`, titled
+     "Release vX.Y.Z". Merging it creates a draft GitHub release `vX.Y.Z`
+     with the announcement and the changelog section as notes.
+  3. Publish the draft and tick "Create a discussion for this release" with
+     the category Announcements, so the notes are posted there (a draft
+     cannot carry the category itself). Publishing uploads to PyPI (approve the `pypi`
+     environment) and Zenodo archives the release and mints a DOI. The push
+     to `main` deploys the docs.
 - Semantic versioning: new features bump the minor version, fixes only the
   patch version.

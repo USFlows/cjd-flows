@@ -83,7 +83,8 @@ def test_metrics_match_sklearn(seed, ties):
     if ties:
         s_in, s_out = s_in.round(), s_out.round()
     y = np.r_[np.zeros(300), np.ones(200)]
-    s = np.r_[s_in.numpy(), s_out.numpy()]
+    # float64: given float32, sklearn computes average precision in float32
+    s = np.r_[s_in.numpy(), s_out.numpy()].astype(np.float64)
     assert auroc(s_in, s_out) == pytest.approx(skm.roc_auc_score(y, s), abs=1e-10)
     assert aupr(s_in, s_out) == pytest.approx(skm.average_precision_score(y, s), abs=1e-10)
     fpr, tpr, _ = skm.roc_curve(y, s, drop_intermediate=False)
@@ -108,7 +109,7 @@ def test_scores_shapes_and_values():
     flow = make_flow()
     x = torch.randn(100, 4) * 2
     s = anomaly_scores(flow, x, batch_size=33)
-    assert set(s) == {"nll", "latent_norm", "typicality", "hdr"}
+    assert set(s) == {"nll", "latent_norm", "typicality", "hdr", "hdr_tail"}
     for v in s.values():
         assert v.shape == (100,)
     with torch.no_grad():
@@ -120,6 +121,9 @@ def test_scores_shapes_and_values():
     stats = pytest.importorskip("scipy.stats")
     assert torch.allclose(s["hdr"].double(), torch.from_numpy(stats.chi(4).cdf(r.numpy())), atol=1e-5)
     assert torch.allclose(s["typicality"].double(), -torch.from_numpy(stats.chi(4).logpdf(r.numpy())), atol=1e-4)
+    assert s["hdr_tail"].dtype == torch.float64
+    ref_tail = -torch.from_numpy(stats.chi(4).logsf(s["latent_norm"].double().numpy()))
+    assert torch.allclose(s["hdr_tail"], ref_tail, rtol=1e-9, atol=1e-12)
 
 
 def test_nll_and_latent_norm_same_auroc():
