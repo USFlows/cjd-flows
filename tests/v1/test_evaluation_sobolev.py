@@ -84,6 +84,28 @@ def test_float32_latents_are_processed_in_float64():
         assert es32[key] == pytest.approx(es64[key], rel=1e-9, abs=1e-12)
 
 
+@pytest.mark.parametrize("factor", [1e-200, 1e200, 1e-300, 1e300])
+def test_tiny_and_huge_finite_latents(factor):
+    # the unscaled squared L2 norm underflows to 0 / overflows to inf for such
+    # finite latents; directions are scale invariant, so every directional
+    # result must equal that of the unit-scale latents, and the radial part
+    # must see the true (finite, nonzero) norms instead of raising
+    rng = np.random.default_rng(3)
+    z = rng.standard_normal((40, 5)) * np.linspace(0.5, 2.0, 5) + 0.2
+    ev, ev_scaled = _ev(z), _ev(z * factor)
+    for method in ("chi2", "pearson3"):
+        assert ev_scaled.rayleigh_test(method=method) == pytest.approx(ev.rayleigh_test(method=method), rel=1e-9)
+        assert ev_scaled.bingham_test(method=method) == pytest.approx(ev.bingham_test(method=method), rel=1e-9)
+    es, es_scaled = ev.directional_effect_sizes(n_null=0), ev_scaled.directional_effect_sizes(n_null=0)
+    for key in ("mean_direction_sq", "anisotropy_cv2", "worst_direction"):
+        assert es_scaled[key] == pytest.approx(es[key], rel=1e-9, abs=1e-12)
+    assert ev_scaled._latent_norms() == pytest.approx(np.linalg.norm(z, axis=1) * factor, rel=1e-9)
+    assert _ev(z * factor, p=1.0)._latent_norms() == pytest.approx(np.abs(z).sum(axis=1) * factor, rel=1e-9)
+    ev_scaled.norm_distribution = _gaussian_norm(5)
+    res = ev_scaled.test_spherical_symmetry(seed=0)  # raised before the fix
+    assert res["rejected"] and 0 <= res["p_value"] <= 1
+
+
 def test_large_gram_uses_iterative_eigensolver(monkeypatch):
     rng = np.random.default_rng(2)
     v = _uniform_dirs(rng, 1, 30, 50)[0]

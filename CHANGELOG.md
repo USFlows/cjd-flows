@@ -20,7 +20,10 @@ uses [semantic versioning](https://semver.org/).
   `p != 2` and for `n < 20`; for `D = 1` the default Rayleigh p-value is the
   exact binomial sign test). Monte-Carlo null directions for small `p` are
   generated in log space, so they stay finite where the Lp-unit coordinates
-  underflow.
+  underflow. Observed latents are rescaled per row before their L2 direction
+  and their norm are taken, so tiny or huge finite latents (`1e-200`,
+  `1e200`) do not underflow or overflow; this also makes the existing norm
+  diagnostics of `RadialFlowEvaluator` exact for such latents.
   `directional_effect_sizes` gives an unbiased squared mean direction and
   squared coefficient of variation of the directional variances with their
   exact null standard deviations, the derived `shift` and `anisotropy_cv`

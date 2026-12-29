@@ -94,12 +94,22 @@ _AUTO_MC_BELOW_N = 20
 
 
 def _unit_directions(latents: np.ndarray) -> np.ndarray:
-    """L2 directions ``z / ||z||_2`` of centred latents ``(n, D)``, in float64."""
+    """L2 directions ``z / ||z||_2`` of centred latents ``(n, D)``, in float64.
+
+    Each row is first divided by its largest absolute coordinate: the squared
+    L2 norm of an unscaled row underflows to 0 for tiny finite latents
+    (``[3e-200, 4e-200]``) and overflows to ``inf`` for huge ones
+    (``[3e200, 4e200]``). The direction is scale invariant, so the rescaling
+    does not change it; after it every row has norm in ``[1, sqrt(D)]``.
+    """
     z = np.asarray(latents, dtype=np.float64)
-    norms = np.linalg.norm(z, axis=1, keepdims=True)
-    if not (np.isfinite(norms).all() and (norms > 0).all()):
-        raise ValueError("Directional tests need finite, nonzero latents (a latent lies at the centre)")
-    return z / norms
+    if not np.isfinite(z).all():
+        raise ValueError("Directional tests need finite latents")
+    scale = np.max(np.abs(z), axis=1, keepdims=True)
+    if not (scale > 0).all():
+        raise ValueError("Directional tests need nonzero latents (a latent lies at the centre)")
+    z = z / scale
+    return z / np.linalg.norm(z, axis=1, keepdims=True)
 
 
 def _direction_sum_sq(v: np.ndarray) -> float:
@@ -287,7 +297,18 @@ class RadialFlowEvaluator:
         return z.reshape(z.shape[0], -1)
 
     def _latent_norms(self) -> np.ndarray:
-        return torch.linalg.vector_norm(self.latents, ord=self.p, dim=1).detach().cpu().numpy()
+        """Lp norms of the centred latents, in float64.
+
+        Each finite, nonzero row is divided by its largest absolute coordinate
+        before taking the norm and the factor is multiplied back afterwards
+        (the norm is absolutely homogeneous): unscaled, ``|z_i|^p`` underflows
+        to 0 for tiny finite latents (``[3e-200, 4e-200]``) and overflows to
+        ``inf`` for huge ones. Zero and non-finite rows keep their plain norm.
+        """
+        z = self.latents.detach().cpu().to(torch.float64)
+        scale = z.abs().amax(dim=1, keepdim=True)
+        scale = torch.where(torch.isfinite(scale) & (scale > 0), scale, torch.ones_like(scale))
+        return (torch.linalg.vector_norm(z / scale, ord=self.p, dim=1) * scale.squeeze(1)).numpy()
 
     def _norm_samples(self, n_samples: int) -> np.ndarray:
         with torch.no_grad():
