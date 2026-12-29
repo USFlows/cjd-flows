@@ -211,6 +211,13 @@ uses [semantic versioning](https://semver.org/).
   Python on the context size: a graph traced with batch size 1 (the default
   example of `to_onnx`) now also accepts a larger batch with a `(B, c)`
   context instead of failing in a fixed `reshape(1, c)`.
+- `to_onnx` no longer prints the legacy exporter's graph dump (about 80 kB on
+  stdout for QK-RMSNorm models): with the automatic choice, models containing
+  `nn.RMSNorm` (at any opset) go straight to the dynamo exporter, whose
+  progress lines and torchvision registry warnings are silenced; other models
+  keep legacy-then-dynamo. Nothing is captured or redirected. If both
+  exporters fail, the `RuntimeError` names both errors, truncated, and chains
+  the full one (#92).
 
 ### Security
 
