@@ -19,20 +19,16 @@ unless ``with_context=False`` (then ``flow.default_context`` is baked in).
 
 The legacy TorchScript exporter (``dynamo=False``) is used if available
 (it needs only ``onnx``); otherwise the dynamo exporter (needs ``onnxscript``).
-With the automatic choice a failed legacy attempt falls back to dynamo
-silently: the legacy exporter's graph dump (C++ output on stdout) is captured
-at file-descriptor level and only logged at DEBUG level (logger
-``cjd_flows.export``).
+With the automatic choice, models containing ops the legacy exporter cannot
+handle (``nn.RMSNorm``) go straight to dynamo, because a failed legacy attempt
+prints a very long graph dump; other models use legacy first, dynamo as
+fallback. No output is captured or redirected.
 """
 
 from __future__ import annotations
 
 import inspect
-import io
 import logging
-import os
-import sys
-import tempfile
 import warnings
 from pathlib import Path
 from typing import Dict, Optional, Union
@@ -49,9 +45,6 @@ _IO = {
 }
 
 
-log = logging.getLogger(__name__)
-
-
 def _short(e: BaseException, max_lines: int = 3, max_chars: int = 300) -> str:
     """``Type: first lines of the message``, truncated, without graph dumps."""
     lines = (str(e).strip().splitlines() or [""])
@@ -61,77 +54,31 @@ def _short(e: BaseException, max_lines: int = 3, max_chars: int = 300) -> str:
     return f"{type(e).__name__}: {text}" + (" [...truncated]" if cut else "")
 
 
-def _flush_c_stdio() -> None:
-    """Flushes all C stdio buffers (the legacy exporter prints through C++)."""
-    import ctypes
-
-    libs = ["ucrtbase", "msvcrt"] if os.name == "nt" else [None]
-    for name in libs:
-        try:
-            ctypes.CDLL(name).fflush(None)
-            return
-        except Exception:  # pragma: no cover - platform without such a library
-            continue
+#: Module types the legacy TorchScript exporter cannot export at any opset
+#: (``aten::rms_norm`` has no symbolic function there, even where ONNX has a
+#: native ``RMSNormalization``). Extend this tuple when another such op is found.
+_LEGACY_UNSUPPORTED = tuple(t for t in (getattr(nn, "RMSNorm", None),) if t is not None)
 
 
-class _capture_fds:
-    """Redirects file descriptors 1 and 2 (also C++ output) to a temp file.
+def _needs_dynamo(module: nn.Module) -> bool:
+    """Whether ``module`` contains ops the legacy exporter cannot handle.
 
-    The captured text is available with :meth:`text`; nothing reaches the console.
+    Detects :data:`_LEGACY_UNSUPPORTED` module instances (``nn.RMSNorm``, used by
+    ``JetConditioner`` and ``TransformerAutoregressive`` with ``qk_norm=True``).
+    A direct call of ``F.rms_norm`` outside such a module is not detected; pass
+    ``dynamo=True`` for those.
     """
+    return any(isinstance(m, _LEGACY_UNSUPPORTED) for m in module.modules())
 
-    def __enter__(self) -> _capture_fds:
-        self._file = tempfile.TemporaryFile(mode="w+b")
-        self._saved = []
-        self._active = True
-        for stream in (sys.stdout, sys.stderr):
-            try:
-                stream.flush()
-            except Exception:  # pragma: no cover
-                pass
-        _flush_c_stdio()
-        try:
-            for fd in (1, 2):
-                self._saved.append((fd, os.dup(fd)))
-                os.dup2(self._file.fileno(), fd)
-        except OSError:  # pragma: no cover - no usable fds: leave output alone
-            self._restore()
-        # Python-level writes too (sys.stdout may be replaced, e.g. by pytest)
-        self._streams = (sys.stdout, sys.stderr)
-        self._py = io.TextIOWrapper(os.fdopen(os.dup(self._file.fileno()), "wb", buffering=0), write_through=True)
-        sys.stdout = sys.stderr = self._py
-        return self
 
-    def _restore(self) -> None:
-        for fd, saved in self._saved:
-            os.dup2(saved, fd)
-            os.close(saved)
-        self._saved = []
+class _DropMissingPackageWarnings(logging.Filter):
+    """Drops the exporter's "<package> is not installed. Skipping ..." warnings."""
 
-    def size(self) -> int:
-        """Number of bytes captured so far."""
-        self._file.flush()
-        return self._file.seek(0, 2)
+    def filter(self, record: logging.LogRecord) -> bool:
+        return "is not installed" not in record.getMessage()
 
-    def text(self, start: int = 0, limit: int = 100_000) -> str:
-        """Captured output from byte offset ``start`` on (at most ``limit`` bytes)."""
-        self._file.flush()
-        self._file.seek(start)
-        data = self._file.read(limit)
-        self._file.seek(0, 2)  # the fds share this offset: writers must continue at the end
-        return data.decode(errors="replace")
 
-    def __exit__(self, *exc) -> None:
-        for stream in (sys.stdout, sys.stderr):
-            try:
-                stream.flush()
-            except Exception:  # pragma: no cover
-                pass
-        _flush_c_stdio()  # still inside the capture: buffered C output goes to the temp file
-        sys.stdout, sys.stderr = self._streams
-        self._py.close()
-        self._restore()
-        self._file.close()
+_REGISTRY_FILTER = _DropMissingPackageWarnings()
 
 
 class _Wrapper(nn.Module):
@@ -228,15 +175,14 @@ def to_onnx(
             ``True`` iff ``flow.context_dim > 0``).
         example: optional example input (shape ``(B, *event_shape)``, or
             ``(B, *latent_shape)`` for ``"sample"``/``"inverse"``).
-        dynamo: force the exporter (``None``: legacy TorchScript exporter if
-            available, else dynamo). With ``None`` a failed legacy attempt
-            falls back to dynamo without printing anything; if both fail a
-            ``RuntimeError`` names both (truncated) errors. ``True``/``False``
-            use only that exporter and do not capture its output. Note that
-            the automatic choice redirects the process-wide file descriptors 1
-            and 2 and ``sys.stdout``/``sys.stderr`` while it runs, so console
-            output of other threads during the export is discarded; pass
-            ``dynamo=True``/``False`` to avoid this.
+        dynamo: force the exporter (``None``: automatic). Automatic: dynamo
+            directly if the model contains ops the legacy exporter cannot
+            export at any opset (``nn.RMSNorm``, see
+            ``_LEGACY_UNSUPPORTED``), so no noisy failed attempt happens;
+            otherwise the legacy TorchScript exporter if available, with
+            dynamo as fallback. If both fail a ``RuntimeError`` names both
+            (truncated) errors, the full legacy error stays reachable as
+            ``__cause__.__context__``. ``True``/``False`` use only that exporter.
         freeze_linear: export the channel-linear layers (LU, orthogonal,
             Householder, ActNorm, ...) as frozen matrices via
             :func:`~cjd_flows.bijections.merge_linear` (consecutive ones are
@@ -286,9 +232,15 @@ def to_onnx(
         if dynamic_batch:
             b = torch.export.Dim("batch", min=1)
             shapes = tuple({0: b} for _ in args)
+        # verbose=False silences the exporter's progress lines (no output capture needed)
+        kw = {"verbose": False} if "verbose" in export_sig else {}
+        # the exporter warns once per missing optional package (torchvision ops) while
+        # it builds its registry; those warnings are irrelevant for flows
+        # (a filter, not a level change: idempotent, nothing to restore, thread-safe)
+        logging.getLogger("torch.onnx._internal.exporter._registration").addFilter(_REGISTRY_FILTER)
         torch.onnx.export(
             wrapper, args, str(path), input_names=input_names, output_names=[out_name],
-            dynamic_shapes=shapes, opset_version=opset, dynamo=True,
+            dynamic_shapes=shapes, opset_version=opset, dynamo=True, **kw,
         )
 
     was_training = flow.training
@@ -299,35 +251,22 @@ def to_onnx(
                 via_dynamo()
             elif dynamo is False or not has_flag:
                 legacy()
+            elif _needs_dynamo(wrapper):
+                # ops the legacy exporter fails on (and dumps its graph for): skip it
+                via_dynamo()
             else:
-                # Automatic choice: legacy first, dynamo as fallback. The failed legacy
-                # attempt dumps the whole ONNX graph on stdout from C++, and the dynamo
-                # exporter logs registration warnings on stderr, so both attempts run with
-                # fd-level capture; the output is only logged (debug), never printed.
-                # The records are emitted after the capture ended, so that console
-                # handlers (which hold the original sys.stderr) can show them.
-                err1 = err2 = None
-                text1 = text2 = ""
-                with _capture_fds() as cap:
+                # Automatic choice: legacy first, dynamo as fallback.
+                try:
+                    legacy()
+                except Exception as err1:
                     try:
-                        legacy()
-                    except Exception as e:  # legacy exporter unavailable/failed -> dynamo
-                        err1, text1 = e, cap.text()
-                        mark = cap.size()  # the dynamo part starts here, whatever text1 was cut to
-                        try:
-                            via_dynamo()
-                        except Exception as e2:
-                            err2, text2 = e2, cap.text(start=mark)
-                if err1 is not None:
-                    log.debug("legacy ONNX exporter failed:\n%s\n%s", err1, text1)
-                if err2 is not None:
-                    log.debug("dynamo ONNX exporter failed:\n%s\n%s", err2, text2)
-                    raise RuntimeError(
-                        "ONNX export failed with both exporters "
-                        f"(legacy: {_short(err1)}; dynamo: {_short(err2)}); "
-                        "full messages are logged at DEBUG level on logger "
-                        f"'{log.name}' and chained as exception context"
-                    ) from err2
+                        via_dynamo()
+                    except Exception as err2:
+                        raise RuntimeError(
+                            "ONNX export failed with both exporters "
+                            f"(legacy: {_short(err1)}; dynamo: {_short(err2)}); "
+                            "the full legacy error is the __context__ of the cause"
+                        ) from err2
         return path
     finally:
         flow.train(was_training)

@@ -118,133 +118,133 @@ def _small_tar_flow():
     return Flow([TransformerAutoregressive(tok, embed_dim=16, depth=1, num_heads=2)], StandardNormal(tok))
 
 
-def test_onnx_silent_fallback(tmp_path, capfd):
-    # the legacy exporter fails on QK-RMSNorm and dumps its graph; the fallback is silent
+def _small_jet_flow():
+    from cjd_flows.bijections.coupling import SplitAdditiveCoupling
+    from cjd_flows.conditioners import JetConditioner
+
+    torch.manual_seed(0)
+
+    def cond(i, o):
+        return JetConditioner(i, embed_dim=16, depth=1, num_heads=2, token_size=2, out_dim=o[0])
+
+    layer = SplitAdditiveCoupling((6,), cond, split="channel")
+    with torch.no_grad():
+        for p in layer.parameters():
+            p.add_(torch.randn_like(p) * 0.2)
+    return Flow([layer], StandardNormal((6,)))
+
+
+@pytest.mark.parametrize("make", ["tar", "jet"])
+def test_onnx_silent_fallback(tmp_path, capfd, make):
+    # QK-RMSNorm models go straight to dynamo: no failed legacy attempt, nothing printed
     pytest.importorskip("onnxscript")
     pytest.importorskip("onnxruntime")
-    flow = _small_tar_flow()
+    flow = _small_tar_flow() if make == "tar" else _small_jet_flow()
     capfd.readouterr()
     path = to_onnx(flow, tmp_path / "silent.onnx", batch_size=2)
     out = capfd.readouterr()
     assert out.out == "" and out.err == ""
-    assert verify_onnx(flow, path, torch.randn(3, 4, 3)) < 1e-4
+    x = torch.randn(3, *flow.event_shape)
+    assert verify_onnx(flow, path, x) < 1e-4
 
 
-def test_onnx_both_exporters_fail(tmp_path, monkeypatch, capfd):
-    flow = make_flow()
+def _spy_export(monkeypatch, fail=False):
     calls = []
 
     def fake(*a, dynamo=None, **k):
         calls.append(dynamo)
-        print("GRAPH DUMP " * 1000)
-        raise ValueError(f"fail-{dynamo}\n" + "graph line\n" * 5000)
+        if fail:
+            raise ValueError(f"fail-{dynamo}\n" + "graph line\n" * 5000)
 
     monkeypatch.setattr(torch.onnx, "export", fake)
-    capfd.readouterr()
+    return calls
+
+
+def test_onnx_rmsnorm_model_skips_legacy(tmp_path, monkeypatch):
+    calls = _spy_export(monkeypatch)
+    to_onnx(_small_tar_flow(), tmp_path / "x.onnx")
+    assert calls == [True]
+    calls.clear()
+    to_onnx(_small_jet_flow(), tmp_path / "x.onnx")
+    assert calls == [True]
+
+
+@pytest.mark.parametrize("opset", [17, 20, 23, 24])
+def test_onnx_rmsnorm_model_skips_legacy_at_every_opset(tmp_path, monkeypatch, opset):
+    # the legacy exporter has no symbolic for aten::rms_norm at any opset
+    calls = _spy_export(monkeypatch)
+    to_onnx(_small_tar_flow(), tmp_path / "x.onnx", opset=opset)
+    assert calls == [True]
+
+
+def test_registry_filter_drops_only_missing_package_records():
+    import logging
+
+    from cjd_flows.export import _REGISTRY_FILTER
+
+    def rec(msg):
+        return logging.LogRecord("x", logging.WARNING, "f", 1, msg, None, None)
+
+    assert not _REGISTRY_FILTER.filter(rec("torchvision is not installed. Skipping torchvision::nms"))
+    assert _REGISTRY_FILTER.filter(rec("some other warning"))
+
+
+def test_onnx_export_silent_in_subprocess(tmp_path):
+    # pytest captures logging and warnings itself, so capfd cannot see them:
+    # check the real stdout/stderr of a plain interpreter
+    import subprocess
+    import sys
+
+    pytest.importorskip("onnxscript")
+    script = (
+        "import sys, torch\n"
+        "from cjd_flows.bijections import TransformerAutoregressive\n"
+        "from cjd_flows.core import Flow, StandardNormal\n"
+        "from cjd_flows.export import to_onnx\n"
+        "torch.manual_seed(0)\n"
+        "tok = (4, 3)\n"
+        "flow = Flow([TransformerAutoregressive(tok, embed_dim=16, depth=1, num_heads=2)], StandardNormal(tok))\n"
+        "to_onnx(flow, sys.argv[1], batch_size=2, opset=None if sys.argv[2] == 'None' else int(sys.argv[2]))\n"
+    )
+    # (an explicit opset < 18 makes the dynamo exporter itself warn about version conversion)
+    for opset in (None, 23):
+        r = subprocess.run(
+            [sys.executable, "-c", script, str(tmp_path / f"s{opset}.onnx"), str(opset)],
+            capture_output=True, text=True, timeout=600,
+        )
+        assert r.returncode == 0, r.stderr[-2000:]
+        assert r.stdout == "" and r.stderr == ""
+
+
+def test_onnx_model_without_rmsnorm_uses_legacy(tmp_path, monkeypatch):
+    calls = _spy_export(monkeypatch)
+    to_onnx(make_flow(), tmp_path / "x.onnx")
+    assert calls == [False]
+
+
+def test_onnx_both_exporters_fail(tmp_path, monkeypatch):
+    calls = _spy_export(monkeypatch, fail=True)
     with pytest.raises(RuntimeError) as ei:
-        to_onnx(flow, tmp_path / "x.onnx")
+        to_onnx(make_flow(), tmp_path / "x.onnx")
     msg = str(ei.value)
     assert calls == [False, True]
     assert "fail-False" in msg and "fail-True" in msg and "legacy" in msg and "dynamo" in msg
     assert len(msg) < 1500 and msg.count("graph line") <= 6 and "truncated" in msg
     assert isinstance(ei.value.__cause__, ValueError)
     assert isinstance(ei.value.__cause__.__context__, ValueError)  # full legacy error kept
-    out = capfd.readouterr()
-    assert "GRAPH DUMP" not in out.out + out.err
-
-
-_SUBPROCESS_SCRIPT = """
-import logging, sys
-import torch
-from cjd_flows.core import Flow, StandardNormal
-from cjd_flows.export import to_onnx
-sys.path.insert(0, sys.argv[2])
-import {helper} as H
-kind, out = sys.argv[1], sys.argv[3]
-{body}
-"""
-
-
-def _run_script(tmp_path, body):
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    here = str(Path(__file__).parent)
-    script = tmp_path / "script.py"
-    script.write_text(_SUBPROCESS_SCRIPT.format(helper="test_export", body=body))
-    res = subprocess.run(
-        [sys.executable, str(script), "x", here, str(tmp_path / "m.onnx")],
-        stdout=open(tmp_path / "out.txt", "wb"), stderr=subprocess.STDOUT, cwd=tmp_path,
-    )
-    assert res.returncode == 0
-    return (tmp_path / "out.txt").read_text()
-
-
-def test_onnx_fallback_leaves_no_buffered_c_output(tmp_path):
-    # C stdio buffers the legacy dump when stdout is a file; it must not appear at exit
-    pytest.importorskip("onnxscript")
-    pytest.importorskip("onnxruntime")
-    out = _run_script(
-        tmp_path,
-        "to_onnx(H._small_tar_flow(), out, batch_size=2)\nprint('MARK', flush=True)",
-    )
-    assert out.strip() == "MARK"
-
-
-def test_onnx_debug_records_reach_console_handler(tmp_path):
-    # a handler created before the export keeps the original stderr; DEBUG records
-    # must be emitted after the capture has ended
-    body = """
-logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
-logging.getLogger("cjd_flows").setLevel(logging.DEBUG)
-def fake(*a, dynamo=None, **k):
-    print("DUMP-%s" % dynamo)
-    raise ValueError("fail-%s" % dynamo)
-torch.onnx.export = fake
-try:
-    to_onnx(H.make_flow(), out)
-except RuntimeError:
-    pass
-"""
-    out = _run_script(tmp_path, body)
-    assert "legacy ONNX exporter failed" in out and "dynamo ONNX exporter failed" in out
-    assert "fail-False" in out and "fail-True" in out
-    assert "DUMP-False" in out
-    # the second record does not repeat the first attempt's output
-    assert out.count("DUMP-False") == 1
-
-
-def test_onnx_dynamo_output_kept_after_large_legacy_dump(tmp_path, monkeypatch, caplog):
-    # the legacy dump exceeds the 100 kB read limit; the dynamo record must still get its own output
-    def fake(*a, dynamo=None, **k):
-        if dynamo is False:
-            print("L" * 150_000)
-        else:
-            print("DYNAMO-MARK")
-        raise ValueError(f"fail-{dynamo}")
-
-    monkeypatch.setattr(torch.onnx, "export", fake)
-    with caplog.at_level("DEBUG", logger="cjd_flows.export"):
-        with pytest.raises(RuntimeError):
-            to_onnx(make_flow(), tmp_path / "x.onnx")
-    records = [r.getMessage() for r in caplog.records if "ONNX exporter failed" in r.getMessage()]
-    assert len(records) == 2
-    assert "DYNAMO-MARK" not in records[0]
-    assert "DYNAMO-MARK" in records[1]
+    assert "graph line" in str(ei.value.__cause__.__context__).splitlines()[-1]
 
 
 @pytest.mark.parametrize("dynamo", [True, False])
 def test_onnx_explicit_exporter_goes_straight(tmp_path, monkeypatch, dynamo):
-    calls = []
-
-    def fake(*a, dynamo=None, **k):
-        calls.append(dynamo)
-        raise ValueError("nope")
-
-    monkeypatch.setattr(torch.onnx, "export", fake)
-    with pytest.raises(ValueError, match="nope"):
+    calls = _spy_export(monkeypatch, fail=True)
+    with pytest.raises(ValueError, match=f"fail-{dynamo}"):
         to_onnx(make_flow(), tmp_path / "x.onnx", dynamo=dynamo)
+    assert calls == [dynamo]
+    # also for models the automatic choice would route elsewhere
+    calls.clear()
+    with pytest.raises(ValueError):
+        to_onnx(_small_tar_flow(), tmp_path / "x.onnx", dynamo=dynamo)
     assert calls == [dynamo]
 
 
