@@ -1,6 +1,7 @@
 """Log survival functions of the norm laws and the ``hdr_tail`` score (issue #107)."""
 
 import math
+import warnings
 
 import pytest
 import torch
@@ -8,7 +9,13 @@ from torch import nn
 
 from cjd_flows.core import Bijection, Flow, StandardNormal
 from cjd_flows.radial import RadialBase
-from cjd_flows.radial._numerics import log_betainc, log_gammaincc
+from cjd_flows.radial._numerics import (
+    log1mexp,
+    log_betainc,
+    log_decreasing_tail_integral,
+    log_gammaincc,
+    log_increasing_tail_integral,
+)
 from cjd_flows.radial.norms import (
     GammaMixture,
     GeneralizedGamma,
@@ -464,3 +471,301 @@ def test_hdr_tail_in_all_kinds_and_duck_typed_fallback():
     s = anomaly_scores(flow, x)
     assert "hdr_tail" in s
     torch.testing.assert_close(s["hdr_tail"], x.abs().sum(-1).double(), rtol=1e-5, atol=1e-5)
+
+
+# ----------------------------------------------------- review findings on PR #160
+def _rel_close(value, ref, rtol):
+    return abs(value - ref) <= rtol * abs(ref)
+
+
+@pytest.mark.parametrize("a", [1e-20, 1e-12, 1e-10, 1e-6, 1e-3, 0.05, 0.5, 0.9])
+def test_log_gammaincc_small_shape_keeps_small_upper_tail(a):
+    # Q(a, x) ≈ a E_1(x) is tiny for tiny a although x <= a; 1 - P loses it (finding 1).
+    # torch.special.gammaincc takes 1 - P up to x = 1.1 (internal review A: 4x off at x = 1.1)
+    xs = [a, 1e-12, 1e-3, 0.1, 0.5, 1.0, 1.0000001, 1.05, 1.1, 1.2, 1.5, 1.5000001, 1.6, 2.0, 5.0]
+    v = log_gammaincc(torch.tensor(a, dtype=F64), torch.tensor(xs, dtype=F64))
+    for x, val in zip(xs, v.tolist()):
+        assert math.isfinite(val)
+        assert _rel_close(val, _mp_log_q(a, x), 1e-10), (a, x, val)
+    # strictly decreasing across both switches (x = 1 of the old code, x = 1.5 of the series)
+    xs = torch.cat([torch.linspace(0.9, 1.7, 801, dtype=F64), torch.tensor([1.0, 1.5], dtype=F64)]).unique()
+    v = log_gammaincc(torch.tensor(a, dtype=F64), xs)
+    assert bool((v.diff() < 0).all()), a
+    assert _rel_close(float(log_gammaincc(torch.tensor(1e-20, dtype=F64), torch.tensor(1e-20, dtype=F64))),
+                      -42.23455043416663, 1e-12)
+
+
+def test_generalized_gamma_small_shape_log_sf():
+    g = GeneralizedGamma(1, a=1e-20, beta=1.0, theta=1.0, learn_shape=False).double()
+    r = torch.tensor([1e-20, 1e-10, 0.5, 1.0, 1.0000001, 1.1, 1.2, 1.5, 2.0], dtype=F64)
+    with torch.no_grad():
+        v = g.log_sf(r)
+        # internal review A: log_sf jumped up by 1.29 just above r = 1
+        dense = g.log_sf(torch.linspace(0.5, 2.5, 2001, dtype=F64))
+    a = float((g.a / g.beta).detach())  # the float32-rounded shape the module stores
+    assert a == pytest.approx(1e-20, rel=1e-5)
+    for x, val in zip(r.tolist(), v.tolist()):
+        assert _rel_close(val, _mp_log_q(a, x), 1e-10), (x, val)
+    assert bool((dense.diff() < 0).all())
+
+
+@pytest.mark.parametrize("name", list(FACTORIES))
+def test_log_sf_python_scalars_are_not_rounded_to_float32(name):
+    # finding 2: a Python radius went through the default float32 dtype (1e40 -> inf, 1e-50 -> 0)
+    norm = FACTORIES[name](3)
+    with torch.no_grad():
+        for r in (1e40, 1e-50):
+            assert float(norm.log_sf(r)) == float(norm.log_sf(torch.tensor(r, dtype=F64))), r
+
+
+def test_student_log_sf_python_scalar_closed_form():
+    # d = 2, ν = 2, θ = 1: X = r²/2 ~ BetaPrime(1, 1), so P(R >= r) = 1 / (1 + r²/2)
+    st = StudentTNorm(2, df=2.0, theta=1.0).double()
+    # with the stored (float32-rounded) ν: P(R >= r) = (1 + x)^{-ν/2}, x = (r/θ)² / ν
+    nu, theta = float(st.df.detach()), float(st.log_theta.detach().exp())
+    assert nu == pytest.approx(2.0, rel=1e-6) and theta == pytest.approx(1.0, rel=1e-6)
+    with torch.no_grad():
+        big, small = float(st.log_sf(1e40)), float(st.log_sf(1e-50))
+    ref_big = -nu / 2 * float(mpmath.log1p(mpmath.mpf(1e40) ** 2 / theta**2 / nu))
+    ref_small = -nu / 2 * float(mpmath.log1p(mpmath.mpf(1e-50) ** 2 / theta**2 / nu))
+    assert _rel_close(big, ref_big, 1e-12) and big == pytest.approx(-183.5137, abs=1e-4)
+    assert _rel_close(small, ref_small, 1e-10) and small < 0
+
+
+def test_lognormal_log_sf_lower_tail_below_ndtr_underflow():
+    # finding 3: torch.special.ndtr returns 0 at z = -9 and -10
+    ln = LogNormalMixture(1, n_components=2, loc=[0.0, 0.5], scale=[1.0, 1.0], weights=[0.3, 0.7], spread=0.0).double()
+    z = [-9.0, -10.0, -20.0]
+    with torch.no_grad():
+        v = ln.log_sf_log_radius(torch.tensor(z, dtype=F64))
+        v_r = ln.log_sf(torch.exp(torch.tensor(z, dtype=F64)))
+    w, mu, sig = (x.detach().tolist() for x in (ln.weights, ln.mu, ln.sigma))
+    for s, val, val_r in zip(z, v.tolist(), v_r.tolist()):
+        ref = -float(sum(wk * mpmath.ncdf((s - mk) / sk) for wk, mk, sk in zip(w, mu, sig)))
+        assert _rel_close(val, ref, 1e-10), (s, val, ref)
+        assert _rel_close(val_r, ref, 1e-10), (s, val_r, ref)
+    assert bool((v.diff() > 0).all())
+
+
+def test_khinchine_float32_lower_tail_resolved():
+    # finding 4: the float32 CDF underflowed at r = 16, 17 (d = 784), so hdr_tail tied at 0
+    r = torch.tensor([14.0, 15.0, 16.0, 17.0, 18.0], dtype=F64)
+    with torch.no_grad():
+        v32 = KhinchineNorm(784).log_sf(r)
+        v64 = KhinchineNorm(784).double().log_sf(r)
+    assert bool((v32 < 0).all()) and bool((v32.diff() < 0).all())
+    torch.testing.assert_close(v32, v64, rtol=1e-3, atol=0.0)
+    # (below the median F_R is now a quadrature of F_C, not the grid density, so every r is
+    # resolved; the remaining 1e-3 covers the float32-rounded θ = √2 of the mixing law)
+    for x, val in zip(r.tolist(), v64.tolist()):
+        # default mixing: R ~ chi(784); log P(R >= r) = log1p(-P(392, r²/2)) ≈ -P
+        ref = -float(mpmath.gammainc(392, 0, mpmath.mpf(x) ** 2 / 2, regularized=True))
+        assert _rel_close(val, ref, 1e-3), (x, val, ref)
+
+
+def _separated_khinchine_ref(s, mix):
+    # P(log R >= s) = Σ_k π_k E[(1 - e^{-(log C_k - s)})_+], log C_k ~ N(μ_k, σ_k²), d = 1
+    tot = mpmath.mpf(0)
+    for w, mu, sig in zip(*(x.detach().tolist() for x in (mix.weights, mix.mu, mix.sigma))):
+        if s < mu + 20 * sig:
+            pts = sorted({s, max(s, mu - 20 * sig), max(s, mu), mu + 20 * sig, mu + 1})
+            tot += w * mpmath.quad(lambda c, mu=mu, sig=sig: mpmath.npdf(c, mu, sig) * (1 - mpmath.e ** (s - c)), pts)
+    return float(mpmath.log(tot))
+
+
+def test_khinchine_separated_mixture_not_missed():
+    # finding 5: a tilt by the local hazard missed the far component (log_sf rose from -2.925 to -2.303)
+    mix = LogNormalMixture(
+        1, n_components=2, loc=[0.0, 10.0], scale=[0.001, 0.001], weights=[0.9, 0.1], spread=0.0
+    ).double()
+    norm = KhinchineNorm(1, mixing=mix).double()
+    s = torch.tensor([0.0, 0.01, 0.02, 2.0, 5.0, 9.99, 10.0], dtype=F64)
+    with torch.no_grad():
+        v = norm.log_sf_log_radius(s)
+        assert float(norm.log_sf(1.0)) > float(norm.log_sf(math.exp(0.01)))
+    assert bool((v.diff() < 0).all())
+    for x, val in zip(s.tolist(), v.tolist()):
+        assert _rel_close(val, _separated_khinchine_ref(x, mix), 1e-10), (x, val)
+
+
+# ------------------------------------------------- internal review of the fixes (B, C, D)
+def _lognormal_khinchine_exact(s, mix, d):
+    """Exact ``log P(log R >= s)`` for ``KhinchineNorm(d, mixing=LogNormalMixture)``.
+
+    ``E[(1 - e^{-d(X - s)})_+]`` for ``X ~ N(μ, σ²)`` is
+    ``Φ(z) - e^{d(s - μ) + d²σ²/2} Φ(z - dσ)`` with ``z = (μ - s)/σ``.
+    """
+    s = mpmath.mpf(s)
+    tot = mpmath.mpf(0)
+    for w, mu, sig in zip(*(x.detach().tolist() for x in (mix.weights, mix.mu, mix.sigma))):
+        z = (mu - s) / sig
+        tot += w * (mpmath.ncdf(z) - mpmath.exp(d * (s - mu) + d * d * sig * sig / 2) * mpmath.ncdf(z - d * sig))
+    return float(mpmath.log(tot))
+
+
+@pytest.mark.parametrize("d,s", [(1, [-3.0, -0.5, -0.05, -0.01]), (10, [-0.5, -0.05, -0.01]), (50, [-0.1, -0.02, -0.005])])
+def test_khinchine_below_median_separated_mixture(d, s):
+    # internal review B: below the median log1p(-F_R) with the grid density was 10 % off (d = 1, s = -0.05)
+    mix = LogNormalMixture(d, n_components=2, loc=[0.0, 10.0], scale=[1e-3] * 2, weights=[0.5, 0.5], spread=0.0)
+    norm = KhinchineNorm(d, mixing=mix.double()).double()
+    with torch.no_grad():
+        v = norm.log_sf_log_radius(torch.tensor(s, dtype=F64))
+    assert bool((v > -math.log(2.0)).all())  # really the below-median branch
+    for x, val in zip(s, v.tolist()):
+        assert _rel_close(val, _lognormal_khinchine_exact(x, norm.mixing, d), 1e-11), (d, x, val)
+
+
+def test_khinchine_narrow_components_no_ties_d50():
+    # internal review B: 40 narrow components (σ = 1e-5), d = 50: log_sf was constant (ties) on [0.0002, 0.0399]
+    w = torch.tensor([0.9**k for k in range(40)], dtype=F64)
+    mix = LogNormalMixture(
+        50, n_components=40, loc=[0.04 * k for k in range(40)], scale=[1e-5] * 40, weights=(w / w.sum()).tolist(),
+        spread=0.0,
+    ).double()
+    norm = KhinchineNorm(50, mixing=mix).double()
+    s = torch.linspace(-0.1, 0.1, 81, dtype=F64)
+    with torch.no_grad():
+        v = norm.log_sf_log_radius(s)
+    assert bool((v.diff() < 0).all())
+    for i in (0, 20, 41, 42, 50, 60, 80):
+        x = float(s[i])
+        assert _rel_close(float(v[i]), _lognormal_khinchine_exact(x, mix, 50), 1e-11), (x, float(v[i]))
+
+
+def test_khinchine_plateau_accuracy_and_monotone_to_tolerance():
+    # internal review C1: on the plateau log_sf rose by up to 2.1e-12 (rtol 1e-12); now 1e-14
+    mix = LogNormalMixture(3, n_components=2, loc=[0.0, 10.0], scale=[1e-3] * 2, weights=[0.9, 0.1], spread=0.0)
+    norm = KhinchineNorm(3, mixing=mix.double()).double()
+    s = torch.linspace(-3.0, 16.0, 1201, dtype=F64)
+    with torch.no_grad():
+        v = norm.log_sf_log_radius(s)
+    assert float(v.diff().max()) < 1e-13
+    for i in range(0, 1201, 60):
+        ref = _lognormal_khinchine_exact(float(s[i]), norm.mixing, 3)
+        assert _rel_close(float(v[i]), ref, 1e-12), (float(s[i]), float(v[i]), ref)
+
+
+def test_khinchine_plateau_monotone_on_dense_grid():
+    # re-review 1: on a dense plateau grid the per-window budget rtol * total added up over the many
+    # small windows at the distant step: isolated errors of 1.5e-13 (rises up to 1.4e-13; with the old
+    # defaults rtol = 1e-12, max_iter = 400 up to 3e-12). Now monotone up to float64 rounding.
+    mix = LogNormalMixture(3, n_components=2, loc=[0.0, 10.0], scale=[1e-3] * 2, weights=[0.9, 0.1], spread=0.0)
+    norm = KhinchineNorm(3, mixing=mix.double()).double()
+    s = torch.linspace(1.5, 2.5, 20001, dtype=F64)
+    with torch.no_grad():
+        v = norm.log_sf_log_radius(s)
+    assert float(v.diff().max()) <= 1e-15  # one ulp of |log P| ≈ 2.3 is 4.4e-16
+    for i in range(0, 20001, 2000):
+        ref = _lognormal_khinchine_exact(float(s[i]), norm.mixing, 3)
+        assert abs(float(v[i]) - ref) <= 1e-14, (float(s[i]), float(v[i]), ref)
+
+
+def test_khinchine_failed_quadrature_not_routed_below_median():
+    # re-review 2: σ = 1e-11 components: the quadrature accepted unchecked windows and returned
+    # log P = +3.37; the median switch then gave -2.5e-8 (the most typical score; exact -17.5)
+    mix = LogNormalMixture(
+        1, n_components=2, loc=[0.0, 5.0], scale=[1e-11] * 2, weights=[0.5, 0.5], spread=0.0
+    ).double()
+    s = torch.tensor([5.0 + 3e-11], dtype=F64)
+    with pytest.warns(RuntimeWarning, match="unreliable"):
+        log_decreasing_tail_integral(mix.log_sf_log_radius, s, 1.0)
+    _, converged = log_decreasing_tail_integral(mix.log_sf_log_radius, s, 1.0, return_converged=True)
+    assert not bool(converged.any())
+    with pytest.warns(RuntimeWarning, match="KhinchineNorm.log_sf: the tail quadrature did not converge"), \
+            torch.no_grad():
+        v = float(KhinchineNorm(1, mixing=mix).log_sf_log_radius(s))
+        log_sc = float(mix.log_sf_log_radius(s))
+    assert v <= min(0.0, log_sc) and v < -math.log(2.0) + 1e-12
+    # converged queries report so
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        _, ok = log_decreasing_tail_integral(
+            lambda u: torch.special.log_ndtr(-u), torch.tensor([0.1, 3.0], dtype=F64), 1.0, return_converged=True
+        )
+    assert bool(ok.all())
+
+
+def test_khinchine_many_separated_components_converge():
+    # internal review C2: max_iter = 400 stopped silently at -0.0700065 (exact -0.0699830)
+    mix = LogNormalMixture(
+        1, n_components=40, loc=[0.5 * k for k in range(40)], scale=[1e-4] * 40, weights=[1 / 40] * 40, spread=0.0
+    )
+    norm = KhinchineNorm(1, mixing=mix.double()).double()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        with torch.no_grad():
+            v = float(norm.log_sf_log_radius(torch.tensor([0.1], dtype=F64)))
+    assert _rel_close(v, _lognormal_khinchine_exact(0.1, norm.mixing, 1), 1e-11)
+    assert v == pytest.approx(-0.0699830, abs=1e-7)
+
+
+def test_tail_quadrature_warns_when_not_converged_and_validates_arguments():
+    s = torch.tensor([0.1, 0.2], dtype=F64)
+    with pytest.warns(RuntimeWarning, match="did not converge"):
+        log_decreasing_tail_integral(lambda u: torch.special.log_ndtr(-u), s, 1.0, max_iter=2)
+    with pytest.warns(RuntimeWarning, match="did not converge"):
+        log_increasing_tail_integral(lambda u: torch.special.log_ndtr(u), s, 1.0, max_iter=2)
+    for kw in ({"d": 0.0}, {"d": -1.0}, {"d": math.inf}, {"window": 0.0}, {"rtol": 0.0}, {"rtol": 1.0},
+               {"rtol": math.nan}, {"max_iter": 0}):
+        args = {"d": 1.0, **kw}
+        d = args.pop("d")
+        for fn in (log_decreasing_tail_integral, log_increasing_tail_integral):
+            with pytest.raises(ValueError):
+                fn(lambda u: torch.special.log_ndtr(-u), s, d, **args)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, F64])
+def test_increasing_tail_integral_closed_forms(dtype):
+    # ∫_0^∞ e^{-e} Φ(s + e/d) de = Φ(s) + e^{d s + d²/2} Φ(-s - d)
+    def exact(s, d):
+        s = mpmath.mpf(s)
+        return float(mpmath.log(mpmath.ncdf(s) + mpmath.exp(d * s + d * d / mpmath.mpf(2)) * mpmath.ncdf(-s - d)))
+
+    cases = [(-3.0, 1.0), (-40.0, 1.0), (0.0, 1.0), (5.0, 1.0), (-3.0, 50.0), (-30.0, 784.0)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for s, d in cases:
+            v = log_increasing_tail_integral(lambda u: torch.special.log_ndtr(u), torch.tensor([s], dtype=dtype), d)
+            assert v.dtype == F64
+            # relative in the integral (≈ 1 - 4.5e-8 at s = 5, so absolute in its log there)
+            ref = exact(float(torch.tensor(s, dtype=dtype)), d)
+            assert abs(float(v) - ref) <= 1e-12 * max(abs(ref), 1e-3), (s, d, float(v), ref)
+        # very narrow steps of F: σ = 1e-5 (the integrand rises by e^{12.5 million} towards the step)
+        v = log_increasing_tail_integral(
+            lambda u: torch.special.log_ndtr(u / 1e-5), torch.tensor([-0.05], dtype=F64), 1.0
+        )
+    ref = float(mpmath.log(mpmath.ncdf(-0.05 / 1e-5) + mpmath.exp(-0.05 + 1e-10 / 2) * mpmath.ncdf(0.05 / 1e-5 - 1e-5)))
+    assert _rel_close(float(v), ref, 1e-12)
+    # non-finite queries give -inf (like the decreasing variant)
+    v = log_increasing_tail_integral(lambda u: torch.special.log_ndtr(u), torch.tensor([math.inf, -math.inf]), 1.0)
+    assert v.tolist() == [-math.inf, -math.inf]
+
+
+def test_log1mexp():
+    x = torch.tensor([-math.inf, -800.0, -40.0, -1.0, -math.log(2.0), -0.5, -1e-10, -1e-300, 0.0], dtype=F64)
+    v = log1mexp(x)
+    for xi, vi in zip(x.tolist(), v.tolist()):
+        ref = float(mpmath.log(1 - mpmath.exp(xi))) if xi < 0 else -math.inf
+        assert vi == ref or _rel_close(vi, ref, 1e-15), (xi, vi, ref)
+    assert log1mexp(torch.tensor([-1e-3], dtype=torch.float32)).dtype == torch.float32
+
+
+def test_khinchine_log_sf_log_radius_non_finite_and_float32():
+    mix = LogNormalMixture(10, n_components=2, loc=[0.0, 3.0], scale=[1e-2] * 2, weights=[0.5, 0.5], spread=0.0)
+    n64 = KhinchineNorm(10, mixing=mix).double()
+    n32 = KhinchineNorm(10, mixing=LogNormalMixture(
+        10, n_components=2, loc=[0.0, 3.0], scale=[1e-2] * 2, weights=[0.5, 0.5], spread=0.0
+    )).float()
+    s = torch.tensor([-math.inf, -2.0, -0.2, 0.0, 1.0, 3.0, 5.0, math.inf, math.nan], dtype=F64)
+    with torch.no_grad():
+        v64 = n64.log_sf_log_radius(s)
+        v32 = n32.log_sf_log_radius(s)
+    for v in (v64, v32):
+        assert v.dtype == F64
+        assert float(v[0]) == 0.0 and float(v[7]) == -math.inf and math.isnan(float(v[8]))
+        assert bool((v[:8].diff() < 0).all())
+    # the float32 module evaluates in float64 from its (float32-rounded) parameters
+    torch.testing.assert_close(v32[1:7], v64[1:7], rtol=1e-6, atol=0.0)
+    for i in range(1, 7):
+        ref = _lognormal_khinchine_exact(float(s[i]), n64.mixing, 10)
+        assert _rel_close(float(v64[i]), ref, 1e-11), (float(s[i]), float(v64[i]), ref)

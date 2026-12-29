@@ -31,6 +31,7 @@ Parametrization conventions
 from __future__ import annotations
 
 import math
+import warnings
 from typing import List, Optional, Sequence, Tuple, Union
 
 import torch
@@ -44,9 +45,12 @@ from ._numerics import (
     bisect_increasing,
     inverse_trigamma,
     lgamma,
+    log1mexp,
     log_betainc,
+    log_decreasing_tail_integral,
     log_exp_tail_integral,
     log_gammaincc,
+    log_increasing_tail_integral,
     log_panel_integrals,
     logcumsumexp,
     make_table,
@@ -75,6 +79,7 @@ __all__ = [
 
 _LOG_EPS = -28.0  # log of the tail mass ignored by support bounds (~7e-13)
 _EULER_GAMMA = 0.5772156649015329
+_LOG_TINY64 = math.log(torch.finfo(torch.float64).tiny)  # ≈ -708.4
 
 
 def _tensor(value, ref: Tensor) -> Tensor:
@@ -225,14 +230,20 @@ class NormDistribution(nn.Module):
         (``torch.special.gammaincc`` has no gradient in its shape argument).
 
         Args:
-            r: radii, any shape and dtype.
+            r: radii, any shape and dtype; Python scalars and sequences are
+                converted straight to float64 (not through the default dtype).
 
         Returns:
             float64 tensor of the shape of ``r`` on the module's device (float64
             also for a float32 module: the tail values must resolve the ranking
             of nearby radii).
         """
-        r64 = torch.as_tensor(r).to(device=self._device, dtype=torch.float64)
+        if isinstance(r, Tensor):
+            r64 = r.to(device=self._device, dtype=torch.float64)
+        else:
+            # Python scalars / sequences go straight to float64: a detour through the
+            # default float32 dtype would overflow (1e40 -> inf) or underflow (1e-50 -> 0)
+            r64 = torch.as_tensor(r, dtype=torch.float64, device=self._device)
         out = self.log_sf_log_radius(safe_log(r64))
         out = torch.where(r64 > 0, out, torch.zeros_like(out))
         out = torch.where(torch.isposinf(r64), torch.full_like(out, -math.inf), out)
@@ -662,11 +673,14 @@ class LogNormalMixture(NormDistribution):
 
         Where the CDF ``F = Σ_k π_k Φ(z_k)`` is below ``1/2`` the result is
         ``log1p(-F)``, which resolves small ``F`` (the log-sum-exp does not).
+        The component CDFs are ``exp(log_ndtr(z_k))``: ``torch.special.ndtr``
+        loses its lower tail (it returns ``0`` from ``z ≈ -8.3`` on, although
+        ``Φ(-10) ≈ 7.6e-24``).
         """
         z = (s.to(torch.float64).unsqueeze(-1) - self.mu.double()) / self.sigma.double()
         log_w = torch.log_softmax(self.logits.double(), -1)
         out = torch.logsumexp(log_w + torch.special.log_ndtr(-z), dim=-1)
-        cdf = (log_w.exp() * torch.special.ndtr(z)).sum(-1)
+        cdf = torch.logsumexp(log_w + torch.special.log_ndtr(z), dim=-1).exp()
         return torch.where(cdf < 0.5, torch.log1p(-cdf.clamp(0.0, 0.5)), out)
 
     def icdf(self, q: Tensor) -> Tensor:
@@ -894,36 +908,63 @@ class KhinchineNorm(NormDistribution):
         ``P(log R >= s) = ∫_0^∞ e^{-e} S_C(s + e/d) de`` (``S_C``: survival
         function of ``log C``, i.e. ``mixing.log_sf_log_radius``). The integral
         has a positive integrand (unlike ``S_C(r) - p_{log R}(s)/d``, which
-        cancels in the tail) and is evaluated by Gauss–Laguerre quadrature
-        tilted by the local decay rate ``1 + h_C(s)/d`` of the integrand
-        (``h_C = -d log S_C / ds``, the hazard rate of ``log C``, from a
-        central difference), so it is accurate in the bulk
-        and in the far tail. Below the median of ``R`` (where ``S_C`` can stay
-        close to ``1`` over a long range of ``e``, a step that the quadrature
-        resolves poorly) ``log1p(-cdf)`` is used instead; it does not cancel
-        there because the closed-form CDF is a sum of positive terms.
+        cancels in the tail) and is evaluated by adaptive windowed
+        Clenshaw–Curtis quadrature (nested 33/17-point rules) with an error
+        check (:func:`~cjd_flows.radial._numerics.log_decreasing_tail_integral`):
+        each window is tilted by the local decay rate ``1 + h_C/d``
+        (``h_C = -d log S_C / ds``, the hazard rate of ``log C``) at its own
+        start, and the windows continue until the remainder bound
+        ``e^{-e} S_C(s + e/d)`` is negligible. So a slowly decaying component
+        of a separated mixing law far above ``s`` is not missed, and the
+        result is accurate in the bulk and in the far tail.
+
+        Where that gives ``P(log R >= s) > 1/2``, i.e. below the median, the
+        small ``F_R`` is computed directly by the same quadrature,
+        ``F_R(s) = ∫_0^∞ e^{-e} F_C(s + e/d) de`` with ``F_C = -expm1(log S_C)``
+        (:func:`~cjd_flows.radial._numerics.log_increasing_tail_integral`),
+        and ``log1p(-F_R)`` is returned. Neither branch uses the grid density
+        :meth:`log_prob_log_radius`, so narrow or separated mixing components
+        are resolved also below the median. Everything is in float64, also for
+        a float32 module. The values are accurate to about ``1e-14``
+        (relative in ``P(R >= r)`` resp. ``F_R``); where the true values of
+        neighbouring radii differ by less (plateaus of ``S_C``), monotonicity
+        holds only up to that tolerance (in the tests, up to the float64
+        rounding of ``log P``). If the quadrature does not converge (it warns;
+        e.g. mixing components narrower than about ``1e-10`` in ``log c``), the
+        value is clamped to its rigorous upper bound ``min(0, log S_C(s))`` and
+        the below-median branch is not used for it. Not differentiable (an
+        evaluation quantity).
         """
         s = s.to(torch.float64)
         shape, flat = s.shape, s.reshape(-1)
         mix, d = self.mixing, self.d
-        cdf = self.cdf(torch.exp(flat).to(self._dtype)).to(torch.float64)
-        low = cdf <= 0.5
-        out = torch.log1p(-cdf.clamp(0.0, 0.5))
-        if bool(low.all()):
-            return out.reshape(shape)
-        up = flat[~low]
-        with torch.no_grad():  # the tilt only affects the accuracy, not the value of the identity
-            # hazard of log C = -d/ds log S_C, by a central difference of the float64 log_sf
-            # (independent of the mixing's dtype, finite where its density underflows)
-            h = 1e-5
-            lsf = mix.log_sf_log_radius(torch.cat([up - h, up + h])).reshape(2, -1)
-            hazard = (lsf[0] - lsf[1]) / (2 * h)
-            rate = 1.0 + torch.nan_to_num(hazard, nan=0.0, posinf=1e300).clamp(0.0, 1e300) / d
+        out, converged = log_decreasing_tail_integral(mix.log_sf_log_radius, flat, d, return_converged=True)
+        # rigorous upper bound: P(log R >= s) <= S_C(s) <= 1 (guards a quadrature that did not converge)
+        log_sc = mix.log_sf_log_radius(flat).detach().to(torch.float64).clamp(max=0.0)
+        out = torch.minimum(out, torch.nan_to_num(log_sc, nan=0.0))
+        # only a converged value may route a query below the median (a failed one could flip a
+        # far-tail point into the bulk)
+        low = torch.isfinite(flat) & converged & (out > -math.log(2.0))
+        n_bad = int((torch.isfinite(flat) & ~converged).sum())
+        if bool(low.any()):
 
-        def log_g(s_: Tensor, e: Tensor) -> Tensor:
-            return -e + mix.log_sf_log_radius((s_ + e / d).reshape(-1)).reshape(e.shape)
+            def log_cdf_c(u: Tensor) -> Tensor:
+                return log1mexp(mix.log_sf_log_radius(u).to(torch.float64).clamp(max=0.0))
 
-        out = out.masked_scatter(~low, log_exp_tail_integral(log_g, up, rate, n_nodes=128))
+            log_f, conv_f = log_increasing_tail_integral(log_cdf_c, flat[low], d, return_converged=True)
+            # F_R below the float64 normal range leaves log1p(-F_R) = -F_R at (or below) underflow:
+            # an unreliable value there does not matter
+            n_bad += int((~conv_f & (log_f > _LOG_TINY64)).sum())
+            out = out.masked_scatter(low, torch.log1p(-torch.exp(log_f).clamp(max=1.0)))
+        if n_bad:
+            warnings.warn(
+                f"KhinchineNorm.log_sf: the tail quadrature did not converge for {n_bad} of {flat.numel()} "
+                "radii; their values are unreliable (upper-tail values are clamped to log S_C)",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        out = torch.where(torch.isneginf(flat), torch.zeros_like(out), out)
+        out = torch.where(torch.isnan(flat), flat, out)
         return out.reshape(shape)
 
     def icdf(self, q: Tensor) -> Tensor:

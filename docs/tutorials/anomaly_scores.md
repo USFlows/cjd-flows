@@ -25,7 +25,10 @@ while typical norms are about 28. All clear anomalies then get the score
 norm law's `log_sf` (e.g. $\log Q(d/2, r^2/2)$ for the Gaussian base) and stays
 finite and strictly increasing in the norm wherever the norm density is
 positive and $F_R$ is above the float64 underflow ($\approx 10^{-300}$), so it
-ranks like `latent_norm`. A NaN latent gives a NaN score (the detection
+ranks like `latent_norm`. Exception: with a `KhinchineNorm` base, `log_sf`
+comes from an adaptive quadrature accurate to about $10^{-14}$ (relative), so
+on plateaus of its mixing law radii whose true tail probabilities differ by
+less than that may be ranked in reverse. A NaN latent gives a NaN score (the detection
 metrics then raise), an infinite one `+inf`. A `TabulatedNorm` without a tail
 has no mass beyond its last knot; there `log_sf` returns a finite, strictly
 decreasing surrogate (about $-700 - \kappa \log(r / r_{\mathrm{last}})$), a

@@ -24,7 +24,12 @@ Scores (:func:`anomaly_scores`):
   strictly increasing in ``r`` wherever the norm density is positive and
   ``F_R(r)`` is above the float64 underflow (``≈ 1e-300``; below the median
   it is ``−log1p(−F_R)`` from the CDF's prefix sums), so it ranks like
-  ``latent_norm``, and stays finite far into the tail. A NaN latent norm
+  ``latent_norm``, and stays finite far into the tail. Exception: for a
+  :class:`~cjd_flows.radial.norms.KhinchineNorm` base ``log_sf`` comes from an
+  adaptive quadrature accurate to about ``1e-14`` (relative); on plateaus of
+  its mixing law, where neighbouring radii differ by less, the score is
+  increasing only up to that tolerance, so radii closer than that may be
+  ranked in reverse (where the quadrature does not converge it warns). A NaN latent norm
   gives NaN (the metrics then raise), ``r = inf`` gives ``+inf``. A
   :class:`~cjd_flows.radial.recalibration.TabulatedNorm` without a tail
   returns a finite tie-breaking surrogate beyond its last knot (see its
