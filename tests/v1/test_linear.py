@@ -364,3 +364,93 @@ def test_shift_state_dict_keeps_init():
     assert b.initialized
     x = torch.randn(4, 3, 2, 2)
     torch.testing.assert_close(a(x), b(x))
+
+
+@pytest.mark.parametrize("soft", [True, False])
+@pytest.mark.parametrize("bad", [0.0, float("inf"), float("-inf"), float("nan"), 1e39, 1e-46, -2.0, 41.0, 81.0, 700.0, 1e-7])
+def test_lu_rejects_invalid_max_log_scale(bad, soft):
+    """Regression (#146): these bounds gave NaN, an overflow error or a silently wrong scale."""
+    with pytest.raises(ValueError, match="max_log_scale"):
+        LULinear((3,), max_log_scale=bad, soft_clamp=soft)
+
+
+@pytest.mark.parametrize("identity_init", [True, False])
+@pytest.mark.parametrize("soft", [True, False])
+@pytest.mark.parametrize("bound", [1e-6, 1.0, 8.0, 40.0, None])
+def test_lu_boundary_max_log_scale_is_finite_and_exact(bound, soft, identity_init):
+    torch.manual_seed(0)
+    layer = LULinear((3,), max_log_scale=bound, soft_clamp=soft, identity_init=identity_init)
+    W = layer.weight()
+    assert W.dtype == torch.float32 and torch.isfinite(W).all()
+    assert torch.isfinite(layer.log_diag()).all()
+    slog = torch.linalg.slogdet(W.double()).logabsdet
+    torch.testing.assert_close(layer.log_abs_det().double(), slog, atol=1e-4, rtol=1e-4)
+    if identity_init:
+        assert layer.log_diag().abs().max().item() == 0.0
+
+
+@pytest.mark.parametrize("soft", [True, False])
+@pytest.mark.parametrize("bound", [1e-6, 1.0, 8.0, 40.0])
+def test_lu_saturated_bound_float32_round_trip(bound, soft):
+    """Review (#146): finiteness must hold with the clamp saturated, not only at init.
+
+    A float32 round trip is not asserted: at bound 40 the weight is far too badly
+    conditioned for it to be accurate.
+    """
+    layer = LULinear((3,), max_log_scale=bound, soft_clamp=soft)
+    with torch.no_grad():
+        layer.log_s.copy_(torch.tensor([50.0, 0.0, -50.0]) * bound)
+    W = layer.weight()
+    assert torch.isfinite(W).all()
+    slog = torch.linalg.slogdet(W.double()).logabsdet
+    torch.testing.assert_close(layer.log_abs_det().double(), slog, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.parametrize("soft", [True, False])
+def test_lu_unit_det_saturated_max_bound_is_finite_float32(soft):
+    """Review (#146): zero-sum centring doubles the raw bound; exp must stay finite."""
+    M = 40.0
+    layer = LULinear((4,), max_log_scale=M, soft_clamp=soft, unit_det=True)
+    with torch.no_grad():
+        layer.log_s.copy_(torch.tensor([4000.0, -4000.0, -4000.0, -4000.0]))
+    assert layer.log_diag().abs().max().item() < 2 * M
+    assert torch.isfinite(layer.weight()).all()
+    assert torch.isfinite(layer(torch.randn(3, 4))).all()
+    assert layer.log_abs_det().abs().item() < 1e-4
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_gin_and_transformer_ar_saturated_max_clamp_is_finite(dtype):
+    """Review (#146): the largest accepted clamp keeps exp(centred log-scale) finite."""
+    from cjd_flows.bijections.autoregressive import TransformerAutoregressive
+    from cjd_flows.bijections.coupling import GINCoupling
+    from cjd_flows.conditioners import MLP
+
+    M = 40.0
+    gin = GINCoupling((8,), lambda i, o: MLP(i, o, hidden=(8,)), clamp=M)
+    p = torch.tensor([[1e4, -1e4, -1e4, -1e4, 0, 0, 0, 0.0]], dtype=dtype)
+    s, _ = gin._scale_shift(p)
+    assert s.dtype == dtype and s.abs().max().item() < 2 * M
+    assert torch.isfinite(torch.exp(s)).all() and (torch.exp(s) > 0).all()
+    assert torch.exp(-s).isfinite().all()
+
+    tar = TransformerAutoregressive((4, 6), embed_dim=64, depth=1, scale=True, clamp=M)
+    p = torch.zeros(1, 4, 12, dtype=dtype)
+    p[..., 0] = 1e4
+    p[..., 1:6] = -1e4
+    _, s = tar._scale_shift(p)
+    assert s.dtype == dtype and s.abs().max().item() < 2 * M
+    assert torch.isfinite(torch.exp(s)).all() and (torch.exp(-s)).isfinite().all()
+
+
+@pytest.mark.parametrize("bad", [0.0, float("inf"), float("nan"), -2.0, 1e-46, 1e39, 41.0, 81.0, 700.0])
+def test_gin_and_transformer_ar_reject_invalid_clamp(bad):
+    """Regression (#146): the inline soft clamp gave NaN at zero-initialised heads."""
+    from cjd_flows.bijections.autoregressive import TransformerAutoregressive
+    from cjd_flows.bijections.coupling import GINCoupling
+    from cjd_flows.conditioners import MLP
+
+    with pytest.raises(ValueError, match="clamp"):
+        GINCoupling((4,), lambda i, o: MLP(i, o, hidden=(8,)), clamp=bad)
+    with pytest.raises(ValueError, match="clamp"):
+        TransformerAutoregressive((4, 6), embed_dim=64, depth=1, scale=True, clamp=bad)

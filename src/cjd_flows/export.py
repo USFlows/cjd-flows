@@ -95,6 +95,8 @@ def export_module(
         raise ValueError(f"mode must be one of {MODES}")
     if with_context is None:
         with_context = getattr(flow, "context_dim", 0) > 0
+    if mode == "log_prob" and hasattr(flow, "_warn_if_likelihood_not_fitted"):
+        flow._warn_if_likelihood_not_fitted(stacklevel=3)  # the export bypasses Flow.log_prob
     return _Wrapper(flow, mode, bool(with_context), freeze_linear=freeze_linear).eval()
 
 

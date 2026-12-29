@@ -201,6 +201,8 @@ well the latents of a trained flow match the radial structure of its base:
 
 - norm-distribution diagnostics (KS, Wasserstein, PP/QQ/KDE),
 - radiality diagnostics (sign symmetry and simplex-uniformity tests),
+- directional uniformity in any dimension (Rayleigh and Bingham tests with
+  effect sizes) and a combined spherical-symmetry test (`test_spherical_symmetry`),
 - calibration-oriented latent-space analysis,
 - fine-grained mismatch diagnostics that help distinguish over- vs. under-approximation of density level sets.
 

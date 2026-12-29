@@ -19,7 +19,9 @@ Scores (:func:`anomaly_scores`):
   density region whose boundary passes through ``x`` (an HDR p-value is
   ``1 − hdr``).
 
-Metrics: :func:`auroc`, :func:`aupr`, :func:`fpr_at_tpr` in pure torch.
+Metrics: :func:`auroc`, :func:`aupr`, :func:`fpr_at_tpr` in pure torch, and
+:func:`fdr_power` (false discovery proportion and power of a rejection set,
+for the conformal outlier test of :mod:`cjd_flows.conformal`).
 """
 
 from __future__ import annotations
@@ -31,7 +33,9 @@ import torch
 from torch import Tensor, nn
 from torch.utils.data import DataLoader, Dataset
 
-from cjd_flows.core import StandardNormal
+from cjd_flows.conformal import _base_center, _base_p
+from cjd_flows.core import StandardNormal, check_likelihood_fitted, likelihood_is_fitted
+from cjd_flows.radial.geometry import lp_norm
 
 ALL_KINDS = ("nll", "latent_norm", "typicality", "hdr")
 DataLike = Union[Tensor, Dataset, DataLoader]
@@ -175,8 +179,19 @@ def anomaly_scores(
     context: Optional[Tensor] = None,
     reference: Optional[TypicalityScorer] = None,
     device: Optional[Union[str, torch.device]] = None,
+    allow_unfitted_likelihood: bool = False,
+    p: Optional[float] = None,
+    center: Optional[Tensor] = None,
 ) -> Dict[str, Tensor]:
     """Computes anomaly scores (higher = more anomalous) batch-wise.
+
+    ``nll``, ``typicality`` and ``hdr`` depend on the fitted base density. For
+    a flow whose likelihood was not fitted (e.g. after
+    :func:`cjd_flows.oneclass.fit_minimal_volume`, see
+    :func:`cjd_flows.core.likelihood_is_fitted`) ``kinds=None`` computes only
+    ``latent_norm``, and requesting one of the others raises ``ValueError``
+    unless ``allow_unfitted_likelihood=True`` or the base was refitted with
+    :func:`cjd_flows.oneclass.refit_base`.
 
     Args:
         flow: a :class:`~cjd_flows.core.Flow`.
@@ -189,19 +204,34 @@ def anomaly_scores(
         reference: fitted :class:`TypicalityScorer`, used for ``typicality``
             if the base has no radial norm distribution.
         device: evaluation device (default: the flow's device).
+        allow_unfitted_likelihood: compute ``nll``/``typicality``/``hdr`` also
+            for a flow whose likelihood was not fitted (see above).
+        p, center: geometry of the ``latent_norm`` score,
+            ``||f(x) - center||_p``, e.g. the ``p``/``center`` a flow was
+            trained with by :func:`cjd_flows.oneclass.fit_minimal_volume`.
+            ``None`` (default): the base's geometry (see
+            :func:`latent_norm`); if only one is given, the other comes from
+            the base as in :class:`~cjd_flows.conformal.ConformalRegion`.
+            ``typicality`` and ``hdr`` evaluate the base's radial law and
+            always use the base's geometry.
 
     Returns:
         ``{kind: (N,) tensor}`` on CPU.
+
+    Raises:
+        ValueError: for unknown or unavailable kinds, or for likelihood-based
+            kinds of a flow whose likelihood was not fitted (see above).
     """
     base = flow.base
     lp_r, cdf_r = _radial_fns(base)
+    fitted = allow_unfitted_likelihood or likelihood_is_fitted(flow)
     available = {"nll", "latent_norm"}
     if lp_r is not None or reference is not None:
         available.add("typicality")
     if cdf_r is not None:
         available.add("hdr")
     if kinds is None:
-        kinds = [k for k in ALL_KINDS if k in available]
+        kinds = [k for k in ALL_KINDS if k in available and (fitted or k == "latent_norm")]
     else:
         kinds = list(kinds)
         for k in kinds:
@@ -212,6 +242,12 @@ def anomaly_scores(
                     f"score {k!r} is not available: the base has no radial norm distribution"
                     + (" and no TypicalityScorer reference was given" if k == "typicality" else "")
                 )
+        if any(k != "latent_norm" for k in kinds):
+            check_likelihood_fitted(flow, f"anomaly_scores(kinds={tuple(kinds)})", allow_unfitted_likelihood)
+
+    custom_geometry = p is not None or center is not None
+    if custom_geometry:
+        p = _base_p(flow, p)  # falls back to the base's p
 
     def fn(f, xb):
         out: Dict[str, Tensor] = {}
@@ -220,10 +256,14 @@ def anomaly_scores(
         if "nll" in kinds:
             out["nll"] = nll
         r = None
-        if any(k in kinds for k in ("latent_norm", "typicality", "hdr")):
+        if any(k in kinds for k in ("typicality", "hdr")) or ("latent_norm" in kinds and not custom_geometry):
             r = latent_norm(f.base, z)
         if "latent_norm" in kinds:
-            out["latent_norm"] = r
+            if custom_geometry:
+                c = _base_center(f, center, z)
+                out["latent_norm"] = lp_norm(z - c, p, len(f.latent_shape))
+            else:
+                out["latent_norm"] = r
         if "typicality" in kinds:
             out["typicality"] = -lp_r(r).to(nll.dtype) if lp_r is not None else reference.score_from_nll(nll)  # type: ignore[union-attr]
         if "hdr" in kinds:
@@ -300,6 +340,44 @@ def fpr_at_tpr(scores_in: Tensor, scores_out: Tensor, tpr: float = 0.95) -> floa
     return float(fp[idx] / s_in.numel())
 
 
+def fdr_power(reject: Tensor, is_outlier: Tensor) -> Dict[str, float]:
+    """False discovery proportion and power of a set of rejections (outliers = positives).
+
+    For multiple-testing protocols such as
+    :func:`cjd_flows.conformal.conformal_outlier_test` (Bates et al.,
+    "Testing for outliers with conformal p-values", Annals of Statistics
+    2023, arXiv:2104.08279). The FDR is the expectation of ``fdp`` over
+    repeated draws; average ``fdp`` over replications to estimate it.
+
+    Args:
+        reject: boolean mask of flagged points, any shape.
+        is_outlier: boolean ground truth with the same shape.
+
+    Returns:
+        ``{"fdp", "power", "n_rejected"}`` with
+        ``fdp = #(reject & ~is_outlier) / max(1, #reject)`` (0 without
+        rejections) and ``power = #(reject & is_outlier) / #is_outlier``
+        (``nan`` if there are no outliers, because the power is undefined).
+    """
+    r = torch.as_tensor(reject).detach()
+    o = torch.as_tensor(is_outlier).detach()
+    if r.shape != o.shape:
+        raise ValueError(f"reject and is_outlier must have the same shape, got {tuple(r.shape)} and {tuple(o.shape)}")
+    for name, t in (("reject", r), ("is_outlier", o)):
+        if t.dtype != torch.bool and bool(((t != 0) & (t != 1)).any()):
+            raise ValueError(f"{name} must be boolean (or 0/1)")
+    r, o = r.bool().flatten().cpu(), o.bool().flatten().cpu()
+    n_rej = int(r.sum())
+    n_out = int(o.sum())
+    false = int((r & ~o).sum())
+    true = n_rej - false
+    return {
+        "fdp": false / max(1, n_rej),
+        "power": true / n_out if n_out else math.nan,
+        "n_rejected": float(n_rej),
+    }
+
+
 def detection_metrics(scores_in: Tensor, scores_out: Tensor, tpr: float = 0.95) -> Dict[str, float]:
     """``{"auroc", "aupr", "fpr@95"}`` (key uses ``round(100 * tpr)``)."""
     return {
@@ -324,20 +402,28 @@ def one_class_protocol(
     For every class ``c``: ``train, test_in, test_out = get_data(c)``, a fresh
     flow ``make_flow(c)`` is trained with ``train_fn(flow, train, **fit_kwargs)``
     (default :func:`cjd_flows.train.fit`) and scored on ``test_in`` (normal)
-    and ``test_out`` (anomalous).
+    and ``test_out`` (anomalous). With
+    ``train_fn=cjd_flows.oneclass.fit_minimal_volume`` use
+    ``kinds=("latent_norm",)`` (or ``None``): likelihood-based kinds raise
+    ``ValueError`` for such flows, see :func:`anomaly_scores`. A ``p`` or
+    ``center`` in ``fit_kwargs`` (the training geometry of
+    ``fit_minimal_volume``) is also used for the ``latent_norm`` score.
 
     Returns:
         ``{c: {kind: {"auroc", "aupr", "fpr@95"}}}``.
     """
     if train_fn is None:
         from cjd_flows.train import fit as train_fn  # type: ignore[no-redef]
+    fit_kwargs = dict(fit_kwargs or {})
+    # the training geometry of fit_minimal_volume(p=..., center=...) is also the scoring geometry
+    geometry = {k: fit_kwargs[k] for k in ("p", "center") if fit_kwargs.get(k) is not None}
     results: Dict[Any, Dict[str, Dict[str, float]]] = {}
     for c in classes:
         train, test_in, test_out = get_data(c)
         flow = make_flow(c)
-        train_fn(flow, train, **(fit_kwargs or {}))
-        s_in = anomaly_scores(flow, test_in, kinds, batch_size)
-        s_out = anomaly_scores(flow, test_out, kinds, batch_size)
+        train_fn(flow, train, **fit_kwargs)
+        s_in = anomaly_scores(flow, test_in, kinds, batch_size, **geometry)
+        s_out = anomaly_scores(flow, test_out, kinds, batch_size, **geometry)
         results[c] = {k: detection_metrics(s_in[k], s_out[k]) for k in s_in}
     return results
 
@@ -350,6 +436,7 @@ __all__ = [
     "auroc",
     "batched_apply",
     "detection_metrics",
+    "fdr_power",
     "fpr_at_tpr",
     "latent_norm",
     "one_class_protocol",
