@@ -9,6 +9,10 @@ and checks how well the latents match the radial structure of the base:
 * **radiality**: sign symmetry of the coordinates and uniformity of the
   normalized absolute latents on the simplex (L1 bases), binned directional
   uniformity, and a permutation HSIC test of norm/direction independence;
+* **directional uniformity** for any dimension: the Rayleigh (mean direction)
+  and Bingham (anisotropy) Sobolev tests of the L2 directions, effect sizes
+  of the directional deviation, and a combined spherical-symmetry test
+  (radial KS test and directional test merged by Fisher's method);
 * **density alignment**: scatter plots of the negative log-likelihood against
   latent norms, and of learned against reference log-probabilities.
 
@@ -24,7 +28,7 @@ Needs the ``eval`` extra (``pip install "cjd-flows[eval]"``).
 from __future__ import annotations
 
 import math
-from typing import Optional
+from typing import Optional, Union
 
 import numpy as np
 import torch
@@ -77,6 +81,125 @@ def _radial_parts(flow):
     norm_distribution = getattr(bd, "norm_distribution", None)
     loc = getattr(bd, "loc", None)
     return p, norm_distribution, loc, flow.backward
+
+
+Seed = Optional[Union[int, np.random.Generator]]
+_SOBOLEV_METHODS =("auto", "pearson3", "chi2", "normal", "mc")
+_CHUNK_ELEMENTS = 2**22  # entries of one block of the Gram matrix (32 MiB in float64)
+_DENSE_EIGEN_MAX = 2048  # largest min(n, D) for a dense eigendecomposition
+# below this sample size "auto" uses the exact Monte-Carlo p-value also for
+# p = 2: the three-moment approximation is liberal for very small n (about
+# 7 % at the 5 % level for n = 3, D = 2; 5.3 % for n = 10)
+_AUTO_MC_BELOW_N = 20
+
+
+def _unit_directions(latents: np.ndarray) -> np.ndarray:
+    """L2 directions ``z / ||z||_2`` of centred latents ``(n, D)``, in float64."""
+    z = np.asarray(latents, dtype=np.float64)
+    norms = np.linalg.norm(z, axis=1, keepdims=True)
+    if not (np.isfinite(norms).all() and (norms > 0).all()):
+        raise ValueError("Directional tests need finite, nonzero latents (a latent lies at the centre)")
+    return z / norms
+
+
+def _sobolev_sums(v: np.ndarray) -> tuple:
+    """``(s1, s2) = (||sum_i v_i||^2, sum_{i,j} (v_i'v_j)^2)`` of unit vectors ``v`` ``(n, D)``.
+
+    ``s2 = ||V'V||_F^2 = ||VV'||_F^2``: the ``D x D`` scatter matrix is used
+    if ``D <= n``, otherwise the Gram matrix in row blocks of at most
+    ``_CHUNK_ELEMENTS`` entries, so memory stays ``O(min(n, D)^2)`` resp.
+    ``O(nD)``.
+    """
+    n, d = v.shape
+    total = v.sum(axis=0)
+    s1 = float(total @ total)
+    if d <= n:
+        s2 = float(np.sum(np.square(v.T @ v)))
+    else:
+        rows = max(1, _CHUNK_ELEMENTS // n)
+        s2 = 0.0
+        for start in range(0, n, rows):
+            s2 += float(np.sum(np.square(v[start:start + rows] @ v.T)))
+    return s1, s2
+
+
+def _top_scatter_eigenvalue(v: np.ndarray) -> float:
+    """Largest eigenvalue of ``S = V'V / n`` (equal to that of the Gram matrix ``VV' / n``)."""
+    n, d = v.shape
+    if min(n, d) <= _DENSE_EIGEN_MAX:
+        m = v.T @ v if d <= n else v @ v.T
+        return float(np.linalg.eigvalsh(m)[-1]) / n
+    from scipy.sparse.linalg import LinearOperator, eigsh
+
+    op = LinearOperator((d, d), matvec=lambda x: v.T @ (v @ x), dtype=np.float64)
+    return float(eigsh(op, k=1, which="LA", v0=np.full(d, d**-0.5), return_eigenvectors=False)[0]) / n
+
+
+def _rayleigh_from_sums(s1: float, s2: float, n: int, d: int) -> float:
+    """Rayleigh statistic ``R = (D/n) sum_{i,j} v_i'v_j = D n ||v_bar||^2``."""
+    return d * s1 / n
+
+
+def _bingham_from_sums(s1: float, s2: float, n: int, d: int) -> float:
+    """Bingham statistic ``Q = n D (D+2)/2 (tr S^2 - 1/D)`` with ``n^2 tr S^2 = s2``."""
+    return d * (d + 2) / (2.0 * n) * (s2 - n * n / d)
+
+
+def _rayleigh_null_moments(n: int, d: int) -> tuple:
+    """Exact ``(df, variance, third central moment)`` of ``R`` under uniformity.
+
+    ``R = D + (2D/n) U`` with the degenerate U-statistic ``U = sum_{i<j} v_i'v_j``:
+    ``E (v'w)^2 = 1/D`` and ``E[(u'v)(v'w)(w'u)] = 1/D^2``, the only
+    non-vanishing terms of ``E U^2`` and ``E U^3``.
+    """
+    return float(d), 2.0 * d * (n - 1) / n, 8.0 * d * (n - 1) * (n - 2) / (n * n)
+
+
+def _bingham_eh2(d: int) -> float:
+    """``E h^2`` of the Bingham kernel ``h = (v'w)^2 - 1/D`` for independent uniform ``v, w``."""
+    return 2.0 * (d - 1) / (d * d * (d + 2.0))
+
+
+def _bingham_null_moments(n: int, d: int) -> tuple:
+    """Exact ``(df, variance, third central moment)`` of ``Q`` under uniformity.
+
+    ``Q = df + (D(D+2)/n) U`` with ``U = sum_{i<j} h(v_i, v_j)``,
+    ``h = (v'w)^2 - 1/D`` and ``(v'w)^2 ~ Beta(1/2, (D-1)/2)``:
+    ``E h^2 = 2(D-1)/(D^2(D+2))``, ``E h^3 = 8(D-1)(D-2)/(D^3(D+2)(D+4))``
+    and ``E[h(u,v) h(v,w) h(w,u)] = 2 E h^2 / (D(D+2))``.
+    """
+    df = (d - 1) * (d + 2) / 2.0
+    m = n * (n - 1) / 2.0
+    eh2 = _bingham_eh2(d)
+    eh3 = 8.0 * (d - 1) * (d - 2) / (d**3 * (d + 2.0) * (d + 4.0))
+    triangle = 2.0 * eh2 / (d * (d + 2.0))
+    scale = d * (d + 2.0) / n
+    return df, scale**2 * m * eh2, scale**3 * (m * eh3 + n * (n - 1.0) * (n - 2.0) * triangle)
+
+
+def _sobolev_p_value(stat: float, moments: tuple, method: str, null_stats: Optional[np.ndarray] = None) -> float:
+    """One-sided p-value of a degenerate Sobolev statistic with exact null ``moments = (df, var, k3)``.
+
+    ``"chi2"``: the fixed-dimension limit ``chi2(df)``; ``"normal"``: the
+    exactly standardized statistic against ``N(0, 1)``; ``"pearson3"``: the
+    shifted gamma law ``c + a chi2(nu)`` with the exact mean, variance and
+    third central moment (``a = k3 / (4 var)``, ``nu = var / (2 a^2)``,
+    ``c = df - a nu``), which equals ``chi2(df)`` as ``n -> infinity`` and
+    tends to the normal limit as ``D -> infinity``; ``"mc"``:
+    ``(1 + #{null >= stat}) / (B + 1)``.
+    """
+    df, var, k3 = moments
+    if method == "chi2":
+        return float(chi2.sf(stat, df))
+    if method == "normal" or (method == "pearson3" and not k3 > 0):
+        return float(norm.sf((stat - df) / math.sqrt(var)))
+    if method == "pearson3":
+        a = k3 / (4.0 * var)
+        nu = var / (2.0 * a * a)
+        return float(chi2.sf((stat - df) / a + nu, nu))
+    if method == "mc":
+        return float((1 + np.count_nonzero(null_stats >= stat)) / (len(null_stats) + 1))
+    raise ValueError(f"Unknown method: {method}")  # pragma: no cover - checked by the callers
 
 
 class RadialFlowEvaluator:
@@ -269,10 +392,15 @@ class RadialFlowEvaluator:
         p_value = 1 - chi2.cdf(chi2_stat, df=len(expected) - 1)
         return chi2_stat, p_value
 
-    def _simulate_lp_directions(self, n, d):
-        """Exact samples of the cone measure on the Lp unit sphere."""
+    def _simulate_lp_directions(self, n, d, rng=None):
+        """Exact samples of the cone measure on the Lp unit sphere.
+
+        ``rng`` is a :class:`numpy.random.Generator`; the default uses the
+        global :mod:`numpy.random` state.
+        """
+        rng = np.random if rng is None else rng
         if math.isinf(self.p):
-            g = np.random.uniform(-1.0, 1.0, size=(n, d))
+            g = rng.uniform(-1.0, 1.0, size=(n, d))
             return g / np.abs(g).max(axis=1, keepdims=True)
         # i.i.d. coordinates x_i with density proportional to exp(-|x|^p), so
         # |x_i|^p = G_i ~ Gamma(1/p); x / ||x||_p = sign * (G_i / sum G)^(1/p)
@@ -280,9 +408,9 @@ class RadialFlowEvaluator:
         # log G via G = G1 * U^(1/a), G1 ~ Gamma(a + 1): finite even when
         # Gamma(a) underflows to 0 for tiny shapes a = 1/p (large p)
         a = 1.0 / self.p
-        log_g = np.log(np.random.gamma(a + 1.0, 1.0, size=(n, d))) + np.log(np.random.uniform(size=(n, d))) / a
+        log_g = np.log(rng.gamma(a + 1.0, 1.0, size=(n, d))) + np.log(rng.uniform(size=(n, d))) / a
         log_ratio = log_g - logsumexp(log_g, axis=1, keepdims=True)
-        return np.random.choice([-1.0, 1.0], size=(n, d)) * np.exp(log_ratio / self.p)
+        return rng.choice([-1.0, 1.0], size=(n, d)) * np.exp(log_ratio / self.p)
 
     @staticmethod
     def _bin_index(directions, n_bins):
@@ -471,6 +599,359 @@ class RadialFlowEvaluator:
             "uniformity_pval": uniformity_pval,
             "uniformity_reject": uniformity_reject,
             "l1_radial_rejected": sign["reject"] or uniformity_reject,
+        }
+
+    # ------------------------------------- directional uniformity (Sobolev tests)
+    def _directions(self) -> np.ndarray:
+        """L2 directions of the centred latents, float64 ``(n, D)``; needs ``n >= 2``."""
+        v = _unit_directions(self.latents.detach().cpu().numpy())
+        if v.shape[0] < 2:
+            raise ValueError("Directional tests need at least two latents")
+        return v
+
+    def _null_directions(self, n: int, d: int, rng: np.random.Generator) -> np.ndarray:
+        """``n`` L2 directions ``z / ||z||_2`` of an exactly Lp-radial law (uniform on the sphere for ``p = 2``)."""
+        g = rng.standard_normal((n, d)) if self.p == 2 else self._simulate_lp_directions(n, d, rng)
+        return g / np.linalg.norm(g, axis=1, keepdims=True)
+
+    def _sobolev_test(self, which: str, method: str, n_mc: int, seed: Seed) -> tuple:
+        if method not in _SOBOLEV_METHODS:
+            raise ValueError(f"Unknown method {method!r}; use one of {_SOBOLEV_METHODS}")
+        auto = method == "auto"
+        if method != "mc" and not auto and self.p != 2:
+            raise ValueError(
+                f"method={method!r} assumes uniform L2 directions (p = 2); use method='mc' for p = {self.p}"
+            )
+        v = self._directions()
+        n, d = v.shape
+        if auto:
+            method = "pearson3" if self.p == 2 and n >= _AUTO_MC_BELOW_N else "mc"
+        if method == "mc" and (isinstance(n_mc, bool) or not isinstance(n_mc, (int, np.integer)) or n_mc < 1):
+            raise ValueError(f"n_mc must be a positive integer, got {n_mc!r}")
+        if which == "rayleigh":
+            from_sums, moments = _rayleigh_from_sums, _rayleigh_null_moments(n, d)
+        else:
+            if d < 2:
+                raise ValueError("The Bingham test needs latent dimension D >= 2")
+            from_sums, moments = _bingham_from_sums, _bingham_null_moments(n, d)
+        stat = from_sums(*_sobolev_sums(v), n, d)
+        null_stats = None
+        if method == "mc":
+            rng = np.random.default_rng(seed)
+            null_stats = np.array(
+                [from_sums(*_sobolev_sums(self._null_directions(n, d, rng)), n, d) for _ in range(n_mc)]
+            )
+        return float(stat), _sobolev_p_value(stat, moments, method, null_stats)
+
+    def rayleigh_test(self, method: str = "auto", n_mc: int = 999, seed: Seed = None) -> tuple:
+        """Rayleigh test of a mean direction of the latents (Sobolev test of degree 1).
+
+        With the L2 directions ``v_i = (z_i - loc) / ||z_i - loc||_2`` the
+        statistic is ``R = (D/n) sum_{i,j} v_i'v_j = D n ||v_bar||^2``
+        (Paindaveine and Verdebout, 2016, Eq. 1). It rejects for large values,
+        i.e. when the latents are shifted away from the base centre. For an
+        L2-radial base (``StandardNormal`` or ``RadialBase`` with ``p = 2``)
+        the directions are uniform on the sphere under H0. Under uniformity
+        ``R`` has mean ``D``, variance ``2D(n-1)/n`` and third central moment
+        ``8D(n-1)(n-2)/n^2`` exactly (the kernel is degenerate; derived for
+        this implementation and checked by Monte Carlo in the tests);
+        ``R -> chi2(D)`` for fixed ``D``, and
+        ``(R - D)/sqrt(2D) -> N(0, 1)`` when ``n, D -> infinity`` in an
+        arbitrary way (Paindaveine and Verdebout, 2016, Theorem 2.1). Rayleigh
+        is the degree-1 Sobolev test (García-Portugués, Navarro-Esteban and
+        Cuesta-Albertos, 2023; Ebner, García-Portugués and Verdebout, 2025).
+
+        For ``p != 2`` the L2 directions are not uniform, but sign symmetry
+        still gives ``E v = 0``; the null law is then simulated exactly
+        (``method="mc"``).
+
+        Args:
+            method: ``"pearson3"`` (shifted gamma law with the exact null
+                mean, variance and third central moment; it equals
+                ``chi2(D)`` as ``n -> infinity`` and tends to the normal limit
+                as ``D -> infinity``), ``"chi2"`` (``chi2(D)``), ``"normal"``
+                (exactly standardized statistic, one-sided; anti-conservative
+                unless ``D`` is large, as the statistic is right-skewed),
+                ``"mc"`` (Monte-Carlo p-value from ``n_mc`` simulated samples
+                of the base's direction law, exact for every ``p`` and ``n``)
+                or ``"auto"`` (``"pearson3"`` for ``p = 2`` and ``n >= 20``,
+                ``"mc"`` otherwise: for very small ``n`` the three-moment
+                approximation is liberal, e.g. about 7 % rejections at the
+                5 % level for ``n = 3``, ``D = 2``). The analytic methods
+                need ``p = 2``.
+            n_mc: number of Monte-Carlo samples for ``"mc"`` (also used by
+                ``"auto"`` when it falls back to ``"mc"``).
+            seed: seed or :class:`numpy.random.Generator` for ``"mc"``.
+
+        Returns:
+            ``(statistic, p_value)``.
+
+        Raises:
+            ValueError: for a latent at the centre, fewer than two latents, an
+                unknown method, ``n_mc < 1`` or an asymptotic method with
+                ``p != 2``.
+
+        References:
+            D. Paindaveine, T. Verdebout. On high-dimensional sign tests.
+            Bernoulli 22(3), 1745-1769, 2016 (arXiv:1311.3118).
+            E. García-Portugués, P. Navarro-Esteban, J. A. Cuesta-Albertos.
+            On a projection-based class of uniformity tests on the
+            hypersphere. Bernoulli 29(1), 181-204, 2023 (arXiv:2008.09897).
+        """
+        return self._sobolev_test("rayleigh", method, n_mc, seed)
+
+    def bingham_test(self, method: str = "auto", n_mc: int = 999, seed: Seed = None) -> tuple:
+        """Bingham test of anisotropic latent directions (Sobolev test of degree 2).
+
+        With the L2 directions ``v_i`` and their scatter matrix
+        ``S = n^{-1} sum_i v_i v_i'`` the statistic is
+        ``Q = n D (D+2)/2 (tr S^2 - 1/D)`` (Cutting, Paindaveine and
+        Verdebout, 2020); it rejects for large values, i.e. when the scatter of
+        the directions is not ``I / D``, the typical failure of a flow that has
+        not whitened its latent. ``tr S^2`` is computed in float64 from the
+        ``D x D`` scatter matrix if ``D <= n`` and from blocks of the Gram
+        matrix otherwise. Under uniformity ``Q`` has mean
+        ``df = (D-1)(D+2)/2`` and variance ``2 df (n-1)/n`` exactly (the
+        third central moment used by ``"pearson3"`` is in
+        ``_bingham_null_moments``);
+        ``Q -> chi2(df)`` for fixed ``D``, and the standardized statistic
+        tends to ``N(0, 1)`` when ``n, D -> infinity`` (Ebner,
+        García-Portugués and Verdebout, 2025, Theorem 2.1 and Eq. 9).
+
+        Bingham is blind to some alternatives that Rayleigh detects, and
+        vice versa (Ebner et al., Section 2.4); use both. For ``p != 2`` the
+        L2 directions still have ``E vv' = I / D`` by sign and permutation
+        symmetry, and the null law is simulated (``method="mc"``).
+
+        Args:
+            method: ``"pearson3"``, ``"chi2"`` (``chi2(df)``), ``"normal"``,
+                ``"mc"`` or ``"auto"``, as in :meth:`rayleigh_test`.
+            n_mc: number of Monte-Carlo samples for ``"mc"``.
+            seed: seed or :class:`numpy.random.Generator` for ``"mc"``.
+
+        Returns:
+            ``(statistic, p_value)``.
+
+        Raises:
+            ValueError: as :meth:`rayleigh_test`, and for ``D < 2``.
+
+        References:
+            C. Cutting, D. Paindaveine, T. Verdebout. On the power of axial
+            tests of uniformity on spheres. Electron. J. Stat. 14,
+            2123-2154, 2020 (arXiv:1910.09391).
+            B. Ebner, E. García-Portugués, T. Verdebout. High-dimensional
+            Sobolev tests on hyperspheres. Preprint, arXiv:2501.10898, 2025.
+        """
+        return self._sobolev_test("bingham", method, n_mc, seed)
+
+    def directional_effect_sizes(self, n_null: int = 20, seed: Seed = None) -> dict:
+        """Effect sizes of the deviation of the latent directions from isotropy.
+
+        p-values of the directional tests become tiny for any fixed deviation
+        once ``n`` is large; these estimates say how large the deviation is.
+        All are computed in float64 from the L2 directions ``v_i`` and are
+        meaningful for every ``p`` (an Lp-radial law has ``E v = 0`` and
+        ``E vv' = I / D``).
+
+        * ``mean_direction_sq``: the unbiased estimate
+          ``(n ||v_bar||^2 - 1) / (n - 1)`` of ``||E v||^2`` (0 in
+          expectation under H0, may be negative).
+        * ``shift``: ``sqrt(D max(mean_direction_sq, 0))``, for Gaussian-like
+          latents approximately the distance of the latent centre from
+          ``loc`` in latent standard deviations.
+        * ``anisotropy_cv2``: the unbiased estimate ``D tr(Sigma^2) - 1`` of
+          the squared coefficient of variation of the eigenvalues of
+          ``Sigma = E vv'`` around their mean ``1/D``, with ``tr(Sigma^2)``
+          estimated by the off-diagonal U-statistic
+          ``(n^2 tr S^2 - n) / (n (n - 1))``; ``anisotropy_cv`` is
+          ``sqrt(max(anisotropy_cv2, 0))``. ``Sigma`` is a second moment, so a
+          mean shift also contributes.
+        * Only the squared estimates are unbiased. ``shift`` and
+          ``anisotropy_cv`` are truncated square roots and therefore biased
+          upward under H0, more so for large ``D`` and small ``n`` (the null
+          noise of ``shift`` is about ``(2D)^{1/4} / sqrt(n)``).
+          ``mean_direction_sq_null_sd`` (``sqrt(2 / (D n (n-1)))``, exact for
+          every ``p``) and ``anisotropy_cv2_null_sd`` (exact for ``p = 2``,
+          Monte Carlo from the ``n_null`` samples otherwise) are the null
+          standard deviations of the squared estimates; ``shift_null`` and
+          ``anisotropy_cv_null`` are the Monte-Carlo null means of ``shift``
+          and ``anisotropy_cv``. Compare an effect size with its null
+          reference before reading it as a deviation.
+        * ``worst_direction``: the largest eigenvalue of ``D S`` (1 for
+          isotropic directions in the population). It is biased upward when
+          ``D / n`` is not small (about ``(1 + sqrt(D/n))^2`` under H0), so
+          ``worst_direction_null`` gives its Monte-Carlo mean under H0 over
+          ``n_null`` simulated samples of the same size, and
+          ``worst_direction_ratio`` the ratio of the two.
+
+        Args:
+            n_null: Monte-Carlo samples for the null references
+                ``worst_direction_null``, ``shift_null``,
+                ``anisotropy_cv_null`` (and ``anisotropy_cv2_null_sd`` for
+                ``p != 2``, which needs ``n_null >= 2``); 0 skips them
+                (``nan`` entries).
+            seed: seed or :class:`numpy.random.Generator` for the null reference.
+
+        Returns:
+            dict with the entries above and ``n``, ``dim``.
+
+        Raises:
+            ValueError: for a latent at the centre, fewer than two latents or
+                a negative ``n_null``.
+        """
+        if isinstance(n_null, bool) or not isinstance(n_null, (int, np.integer)) or n_null < 0:
+            raise ValueError(f"n_null must be a non-negative integer, got {n_null!r}")
+        v = self._directions()
+        n, d = v.shape
+        s1, s2 = _sobolev_sums(v)
+        pairs = n * (n - 1.0)
+        mean_sq = (s1 - n) / pairs
+        cv2 = d * (s2 - n) / pairs - 1.0
+        worst = d * _top_scatter_eigenvalue(v)
+        worst_null = math.nan
+        shift_null = cv_null = math.nan
+        null_cv2 = np.empty(0)
+        if n_null > 0:
+            rng = np.random.default_rng(seed)
+            null_worst, null_shift, null_cv2 = np.empty(n_null), np.empty(n_null), np.empty(n_null)
+            for b in range(n_null):
+                u = self._null_directions(n, d, rng)
+                u1, u2 = _sobolev_sums(u)
+                null_shift[b] = math.sqrt(d * max((u1 - n) / pairs, 0.0))
+                null_cv2[b] = d * (u2 - n) / pairs - 1.0
+                null_worst[b] = d * _top_scatter_eigenvalue(u)
+            worst_null = float(null_worst.mean())
+            shift_null = float(null_shift.mean())
+            cv_null = float(np.sqrt(np.maximum(null_cv2, 0.0)).mean())
+        # exact null standard deviations of the unbiased estimates (degenerate
+        # U-statistics): Var = 2 E h^2 / (n (n - 1)) times the squared scale,
+        # E (v'w)^2 = 1/D for every Lp-radial law; E h^2 of the Bingham kernel
+        # is known in closed form only for uniform directions (p = 2)
+        mean_sq_sd = math.sqrt(2.0 / (d * pairs))
+        if self.p == 2:
+            cv2_sd = d * math.sqrt(2.0 * _bingham_eh2(d) / pairs) if d >= 2 else 0.0
+        else:
+            cv2_sd = float(null_cv2.std(ddof=1)) if len(null_cv2) >= 2 else math.nan
+        return {
+            "mean_direction_sq": float(mean_sq),
+            "mean_direction_sq_null_sd": mean_sq_sd,
+            "shift": math.sqrt(d * max(mean_sq, 0.0)),
+            "shift_null": shift_null,
+            "anisotropy_cv2": float(cv2),
+            "anisotropy_cv2_null_sd": cv2_sd,
+            "anisotropy_cv": math.sqrt(max(cv2, 0.0)),
+            "anisotropy_cv_null": cv_null,
+            "worst_direction": float(worst),
+            "worst_direction_null": worst_null,
+            "worst_direction_ratio": float(worst / worst_null) if n_null > 0 else math.nan,
+            "n": n,
+            "dim": d,
+        }
+
+    def _radial_ks(self, n_samples: int) -> tuple:
+        """KS test of the latent norms: against ``norm_distribution.cdf`` if available, else two-sample."""
+        norms = self._latent_norms()
+        if not (np.isfinite(norms).all() and (norms > 0).all()):
+            raise ValueError("Radial test needs finite, nonzero latent norms (a latent lies at the centre)")
+        if hasattr(self.norm_distribution, "cdf"):
+            try:
+                with torch.no_grad():
+                    r = torch.as_tensor(norms, device=self.device, dtype=self.latents.dtype)
+                    u = self.norm_distribution.cdf(r).detach().cpu().to(torch.float64).numpy().reshape(-1)
+            except NotImplementedError:  # e.g. torch.distributions without a CDF
+                u = None
+            if u is not None:
+                res = stats.kstest(u, "uniform")
+                return float(res.statistic), float(res.pvalue), "ks"
+        res = self.ks_norm_statistic(n_samples)
+        return float(res.statistic), float(res.pvalue), "ks_2samp"
+
+    def test_spherical_symmetry(
+        self,
+        direction: str = "rayleigh+bingham",
+        alpha: float = 0.05,
+        method: str = "auto",
+        n_mc: int = 999,
+        n_samples: int = 10000,
+        n_null: int = 20,
+        seed: Seed = None,
+    ) -> dict:
+        """Combined test that the latents follow the base's radial law (norm law and directions).
+
+        Under H0 the latent ``z - loc`` is Lp-radial with the base norm law:
+        its norm ``||z - loc||_p`` follows the norm law, and its direction is
+        independent of the norm (the L2 direction is a function of the Lp
+        direction). Following Ebner, García-Portugués and Verdebout (2025,
+        Section 3.2), a radial goodness-of-fit p-value and a directional
+        p-value are therefore independent under H0 and are combined by
+        Fisher's method, ``-2 (log p_radial + log p_direction) ~ chi2(4)``.
+
+        * Radial part: one-sample Kolmogorov-Smirnov test of the latent norms
+          against ``norm_distribution.cdf``, or the two-sample test of
+          :meth:`ks_norm_statistic` with ``n_samples`` base samples if the norm
+          law has no CDF.
+        * Directional part: :meth:`rayleigh_test`, :meth:`bingham_test` or both
+          combined by Bonferroni (``min(1, 2 min(p_R, p_B))``). The Bonferroni
+          p-value is super-uniform, so the combination is then conservative.
+
+        The radial p-value is exact only if the norm law was not fitted on the
+        same latents. A learnable :class:`~cjd_flows.RadialBase` (or one
+        recalibrated on data) must be tested on **held-out** data; otherwise
+        the radial part is too optimistic.
+
+        Args:
+            direction: ``"rayleigh+bingham"``, ``"rayleigh"`` or ``"bingham"``.
+            alpha: significance level in ``(0, 1)``.
+            method: p-value method of the directional tests (see
+                :meth:`rayleigh_test`).
+            n_mc: Monte-Carlo samples for ``method="mc"``.
+            n_samples: base norm samples for the two-sample fallback.
+            n_null: Monte-Carlo samples for :meth:`directional_effect_sizes`.
+            seed: seed or :class:`numpy.random.Generator` for the simulations
+                (the two-sample fallback uses torch's global RNG).
+
+        Returns:
+            dict with ``statistic`` (Fisher), ``p_value``, ``rejected``,
+            ``alpha``, ``radial_statistic``, ``radial_p_value``,
+            ``radial_method`` (``"ks"`` or ``"ks_2samp"``), ``direction``,
+            ``direction_p_value``, ``rayleigh`` and ``bingham``
+            (``(statistic, p_value)`` or ``None``) and ``effect_sizes``
+            (:meth:`directional_effect_sizes`).
+
+        Raises:
+            ValueError: for an unknown ``direction``, ``alpha`` outside
+                ``(0, 1)``, and as the component tests.
+
+        References:
+            B. Ebner, E. García-Portugués, T. Verdebout. High-dimensional
+            Sobolev tests on hyperspheres. Preprint, arXiv:2501.10898, 2025.
+        """
+        if direction not in ("rayleigh+bingham", "rayleigh", "bingham"):
+            raise ValueError(f"Unknown direction {direction!r}; use 'rayleigh+bingham', 'rayleigh' or 'bingham'")
+        if not (isinstance(alpha, (int, float)) and 0 < alpha < 1):
+            raise ValueError(f"alpha must lie in (0, 1), got {alpha!r}")
+        rng = np.random.default_rng(seed)
+        rayleigh = self.rayleigh_test(method, n_mc, rng) if "rayleigh" in direction else None
+        bingham = self.bingham_test(method, n_mc, rng) if "bingham" in direction else None
+        dir_ps = [res[1] for res in (rayleigh, bingham) if res is not None]
+        dir_p = min(1.0, len(dir_ps) * min(dir_ps))
+        rad_stat, rad_p, rad_method = self._radial_ks(n_samples)
+        with np.errstate(divide="ignore"):
+            fisher = float(-2.0 * (np.log(rad_p) + np.log(dir_p)))
+        p_value = float(chi2.sf(fisher, 4))
+        return {
+            "statistic": fisher,
+            "p_value": p_value,
+            "rejected": bool(p_value < alpha),
+            "alpha": float(alpha),
+            "radial_statistic": rad_stat,
+            "radial_p_value": rad_p,
+            "radial_method": rad_method,
+            "direction": direction,
+            "direction_p_value": float(dir_p),
+            "rayleigh": rayleigh,
+            "bingham": bingham,
+            "effect_sizes": self.directional_effect_sizes(n_null, rng),
         }
 
     # -------------------------------------------------------- density alignment
