@@ -8,6 +8,26 @@ uses [semantic versioning](https://semver.org/).
 
 ### Added
 
+- **Parallel sampling for `TransformerAutoregressive`** (GS-Jacobi, Liu and
+  Qin 2025, arXiv:2505.12849): `inverse(z, context, *, method="sequential" |
+  "jacobi" | "gauss_seidel", tol=None, max_iter=None, block_size=None)`.
+  Jacobi iterates `x <- invert(z, params(x))` over all tokens in parallel
+  from `x^0 = z`. Gauss-Seidel solves blocks of `block_size` tokens in order
+  (default `ceil(N / 8)`), with Jacobi inside each block and the keys and
+  values of finished blocks cached. Because the map is causal, a block of `L`
+  tokens is exact after `L` passes, also with `scale=True`. The iteration
+  stops early once `|x^{k+1} - x^k| <= tol (1 + |x^{k+1}|)` (default
+  `16 eps` of the dtype). If it has not converged within `max_iter`, or
+  produces non-finite values, the layer decodes sequentially and emits a
+  `RuntimeWarning`. The context manager `cjd_flows.bijections.transformer_inverse`
+  selects the method for every such layer of a flow (`Flow.sample`,
+  `rsample`, `generate`). `"sequential"` stays the default and is unchanged.
+  Under `torch.jit.trace`, ONNX export or `torch.export` the parallel methods
+  fall back to sequential decoding (a trace would freeze the iteration
+  count), with a `RuntimeWarning` except under strict `torch.export`, whose
+  Dynamo tracer drops Python warnings. New benchmark script
+  `benchmarks/tarflow_sampling.py` (time, number of passes including the
+  cache-filling passes, fallback flag, round-trip error).
 - **Certified Lipschitz conditioner** (`LipschitzMLP` and `SandwichLayer` in
   `cjd_flows.conditioners`, Wang and Manchester, ICML 2023,
   arXiv:2301.11526): sandwich layers
