@@ -20,7 +20,8 @@ A constant determinant gives three things:
   ill-conditioned shear, so gradient magnitudes are not guaranteed to be benign.
 
 The library's main ingredient is the **learnable radial base distribution** of
-VeriFlow, first presented at AISoLA 2023 (Abu Zaid, Diekmann, Neider): an
+VeriFlow, first presented at AISoLA 2023 (Abu Zaid, Diekmann, Neider) and
+first published in full at AAAI 2026 (Abu Zaid, Neider, Yalciner): an
 Lp-radial base whose 1-D norm distribution is learned jointly with the flow. A
 uniformly scaling flow changes the density values of its base only by one
 global factor (its constant Jacobian determinant), so with a fixed base its
