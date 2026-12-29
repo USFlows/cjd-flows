@@ -139,8 +139,9 @@ secrets.
   2. The merge posts a link on that PR for the PR `develop` -> `main`, titled
      "Release vX.Y.Z". Merging it creates a draft GitHub release `vX.Y.Z`
      with the announcement and the changelog section as notes.
-  3. Publish the draft and tick "Create a discussion for this release"
-     (category Announcements). Publishing uploads to PyPI (approve the `pypi`
+  3. Publish the draft. It is linked to the Discussions category
+     Announcements (keep "Create a discussion for this release" ticked), so
+     the notes are posted there. Publishing uploads to PyPI (approve the `pypi`
      environment) and Zenodo archives the release and mints a DOI. The push
      to `main` deploys the docs.
 - Semantic versioning: new features bump the minor version, fixes only the

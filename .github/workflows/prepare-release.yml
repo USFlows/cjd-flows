@@ -11,9 +11,10 @@
 #   2. release.yml: merging that PR posts a link on it that opens the PR
 #      develop -> main ("Release vX.Y.Z"); merging that one creates a draft
 #      GitHub release with the announcement and the changelog section as notes.
-#   3. The maintainer publishes the draft (with "Create a discussion for this
-#      release", category Announcements). That starts publish.yml (PyPI, after
-#      approving the `pypi` environment) and Zenodo's archiving (DOI).
+#   3. The maintainer publishes the draft. That posts the notes in the
+#      Discussions category Announcements (preselected on the draft) and starts
+#      publish.yml (PyPI, after approving the `pypi` environment) and Zenodo's
+#      archiving (DOI).
 #
 # Two jobs, as in implement.yml, so that the agent never holds a write token:
 # `prepare` (read-only; the agent runs commands only in the sbx sandbox, through

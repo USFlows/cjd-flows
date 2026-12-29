@@ -7,9 +7,9 @@
 # - A merged PR "Release vX.Y.Z" develop -> main creates a *draft* GitHub
 #   release for the tag vX.Y.Z on the merge commit. Its notes are the
 #   announcement (docs/announcements/vX.Y.Z.md) and the changelog section
-#   (.github/release_notes.py). Publishing the draft is left to the
-#   maintainer: tick "Create a discussion for this release" (category
-#   Announcements) to post it in Discussions. Publishing starts publish.yml
+#   (.github/release_notes.py). The draft is linked to the Discussions
+#   category Announcements, so publishing it also posts the notes there.
+#   Publishing the draft is left to the maintainer; it starts publish.yml
 #   (PyPI, after the maintainer approves the `pypi` environment) and Zenodo's
 #   archiving. A draft starts none of these.
 name: Release
@@ -95,6 +95,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: write
+      discussions: write  # the draft is linked to the Announcements category
     env:
       GH_TOKEN: ${{ github.token }}
       MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
@@ -114,5 +115,6 @@ jobs:
           python3 -I .github/release_notes.py "$version" > "$RUNNER_TEMP/notes.md"
           title=$(python3 -I .github/release_notes.py --title "$version")
           gh release create "v$version" --draft --target "$MERGE_SHA" \
-            --title "v$version${title:+ — $title}" --notes-file "$RUNNER_TEMP/notes.md"
-          echo "Draft release v$version created; publish it on the Releases page (tick \"Create a discussion for this release\", category Announcements)." >> "$GITHUB_STEP_SUMMARY"
+            --title "v$version${title:+ — $title}" --notes-file "$RUNNER_TEMP/notes.md" \
+            --discussion-category Announcements
+          echo "Draft release v$version created; publish it on the Releases page (the Announcements discussion is preselected)." >> "$GITHUB_STEP_SUMMARY"
