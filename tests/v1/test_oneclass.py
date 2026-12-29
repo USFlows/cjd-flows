@@ -728,7 +728,7 @@ def test_anomaly_scores_refuse_base_dependent_scores_of_unfitted_flow():
     flow = _small_flow()
     x = torch.randn(40, 2, dtype=torch.float64)
     full = anomaly_scores(flow, x)
-    assert set(full) == {"nll", "latent_norm", "typicality", "hdr"}
+    assert set(full) == {"nll", "latent_norm", "typicality", "hdr", "hdr_tail"}
     flow.objective = "minimal_volume"
     with warnings.catch_warnings():
         warnings.simplefilter("error")
@@ -736,7 +736,7 @@ def test_anomaly_scores_refuse_base_dependent_scores_of_unfitted_flow():
         assert set(s) == {"latent_norm"}
         torch.testing.assert_close(s["latent_norm"], full["latent_norm"])
         assert set(anomaly_scores(flow, x, kinds=("latent_norm",))) == {"latent_norm"}
-    for kind in ("nll", "typicality", "hdr"):
+    for kind in ("nll", "typicality", "hdr", "hdr_tail"):
         with pytest.raises(ValueError, match="allow_unfitted_likelihood"):
             anomaly_scores(flow, x, kinds=(kind, "latent_norm"))
     s = anomaly_scores(flow, x, allow_unfitted_likelihood=True)

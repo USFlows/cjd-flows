@@ -16,6 +16,12 @@ Norm distributions
 
 .. automodule:: cjd_flows.radial.norms
 
+Every norm distribution provides ``log_sf(r) = log P(R >= r)`` in float64,
+computed directly as an upper tail (incomplete gamma and beta functions by
+the continued fractions of DLMF 8.9.2 and 8.17.22, ``log_ndtr``, survival sums
+of tables, tilted Gauss–Laguerre quadrature for Khinchine mixtures and
+directly parametrized profiles); it backs the ``hdr_tail`` anomaly score.
+
 Level sets
 ----------
 

@@ -8,6 +8,30 @@ uses [semantic versioning](https://semver.org/).
 
 ### Added
 
+- **`hdr_tail` anomaly score and `NormDistribution.log_sf`** (#107):
+  `anomaly_scores(..., kinds=("hdr_tail",))` returns
+  `−log(1 − F_R(r)) = −log P(R ≥ r)` in float64, computed directly as an
+  upper tail in log space (below the median as `−log1p(−F)` from prefix sums,
+  so small CDF values are resolved too). It is strictly increasing in the
+  latent norm wherever the density is positive and the CDF is above the
+  float64 underflow, so it ranks like `latent_norm`; a NaN latent gives NaN
+  (not the most typical score) and an infinite one `+inf`. It stays finite far into the tail and
+  is in `ALL_KINDS`; it follows the same `LikelihoodNotFittedWarning` /
+  refusal rules as `hdr`. Every norm law gets `log_sf(r)` (float64; the base
+  class falls back to `log1p(−cdf)`, which saturates): chi for
+  `StandardNormal` and `GeneralizedGamma(Mixture)` / `GammaMixture` /
+  `WeibullMixture` via `log Q(a, x)` (`torch.special.gammaincc`, Legendre's
+  continued fraction, DLMF 8.9.2, where it underflows; log-sum-exp over
+  components), `LogNormalMixture` and `SplineNorm` via `log_ndtr` /
+  `-softplus`, `StudentTNorm` via the incomplete beta continued fraction
+  (DLMF 8.17.22), `KhinchineNorm` via `E[S_C(r e^{E/d})]` by tilted
+  Gauss–Laguerre quadrature, `MonotoneProfileNorm` by suffix sums of its grid
+  plus quadrature of the exact density beyond it, and `TabulatedNorm` by
+  survival sums of its segment masses and the exact Gaussian tail; without a
+  tail it has no mass beyond the last knot, and `log_sf` returns a finite,
+  strictly decreasing tie-breaking surrogate there (phantom mass `e^{-700}`
+  decaying like `(r / r_last)^{-κ}`) instead of tied `-inf` values.
+
 - **Certified Lipschitz conditioner** (`LipschitzMLP` and `SandwichLayer` in
   `cjd_flows.conditioners`, Wang and Manchester, ICML 2023,
   arXiv:2301.11526): sandwich layers
@@ -171,6 +195,11 @@ uses [semantic versioning](https://semver.org/).
 
 ### Fixed
 
+- The `hdr` score saturates at exactly `1.0` in high dimension (for a
+  Gaussian base with `d = 784` from a latent norm of about 36 on, typical
+  norms being about 28), so anomalies tie and the AUROC collapses (#107).
+  `hdr` keeps its meaning (`F_R(r)`, in `[0, 1]`); the documentation now
+  explains the saturation and recommends the new `hdr_tail` score there.
 - Conditioners with context (`MLP`, `ConvNet`, `LipschitzMLP`, MADE, Jet
   and the autoregressive layers, via `_prepare_context`) no longer branch in
   Python on the context size: a graph traced with batch size 1 (the default

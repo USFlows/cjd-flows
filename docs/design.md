@@ -40,7 +40,7 @@ See `src/cjd_flows/core.py`:
 | `radial/` | Lp-radial base distributions with learnable 1-D norm distributions (`norms.py`), geometry (`geometry.py`), `RadialBase` (`base.py`), multi-centre radial mixtures, level-set / HDR utilities (`levelsets.py`), latent calibration error and radial recalibration (`recalibration.py`) |
 | `train.py` | `fit()` trainer: DataLoader, AdamW + warmup + cosine, EMA, grad clip, validation + early stopping, optional soft training / noise augmentation, AMP |
 | `data/` | Preprocessing (uniform dequantization, affine scaling, bpd), toy 2-D datasets, MAF tabular benchmarks, image datasets |
-| `scores.py` | Anomaly / OOD scores (NLL, latent norm, typicality, HDR p-value) and metrics (AUROC, AUPR, FPR@95) |
+| `scores.py` | Anomaly / OOD scores (NLL, latent norm, typicality, HDR p-value `hdr`, its negative log `hdr_tail` from `NormDistribution.log_sf`, which does not saturate in high dimension) and metrics (AUROC, AUPR, FPR@95) |
 | `conformal.py` | Split-conformal prediction regions as pre-images of latent Lp balls (marginal and PAC calibration, conformal p-values, exact log-volume, uniform sampling, residual variant); conformal outlier testing with FDR control (BH/Storey, calibration-conditional p-values, rejection radius; Bates et al. 2023) |
 | `conformal_cond.py` | Context-dependent super-level-set regions (arXiv:2605.06210): `MahalanobisFrontier` (`mu(x)`, lower-triangular `L(x)`), `QuantileNet`, volume-minimizing `fit_super_level_set`, exact `frontier_log_volume`, `SuperLevelSetRegion` (conformal calibration of `G/q`, membership, uniform sampling); vector data only |
 | `oneclass.py` | OneFlow minimal-volume one-class objective (Maziarka et al., TPAMI 2022): Bernstein quantile of latent norms, exact region log-volume, `minimal_volume_loss`, `fit_minimal_volume` (a wrapper around `fit(loss_fn=...)`), `refit_base` (ML refit of the radial base with `f` frozen) |
@@ -82,8 +82,8 @@ instance, and absolute-likelihood reports (`train.evaluate_nll`,
 `radial.recalibration_report`, `TrainResult.bits_per_dim`) raise
 `ValueError` unless the caller passes `allow_unfitted_likelihood=True` or the
 base was refitted. `scores.anomaly_scores` computes only `latent_norm` by
-default for such a flow and refuses the base-dependent `nll`, `typicality`
-and `hdr` scores under the same conditions. A flow trained with explicit
+default for such a flow and refuses the base-dependent `nll`, `typicality`,
+`hdr` and `hdr_tail` scores under the same conditions. A flow trained with explicit
 `p`/`center` is scored in that geometry with
 `anomaly_scores(..., p=p, center=center)` (and
 `ConformalRegion(..., p=p, center=center)`). Maximum-likelihood `fit`

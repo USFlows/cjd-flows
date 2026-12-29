@@ -14,6 +14,22 @@ scores (higher = more anomalous) batch-wise:
 | `latent_norm` | $\lVert f(x) - \mathrm{loc} \rVert_p$ | any base |
 | `typicality` | $-\log p_R(\lVert z \rVert)$ | radial base; for other bases a {class}`~cjd_flows.scores.TypicalityScorer` fitted on reference data gives $\lvert \mathrm{nll}(x) - \overline{\mathrm{nll}}_{\mathrm{ref}} \rvert$ |
 | `hdr` | radius CDF $F_R(\lVert z \rVert)$; for radially decreasing profiles this is the mass of the latent region more likely than $z$ (HDR p-value $= 1 -$ `hdr`) | radial base with a CDF |
+| `hdr_tail` | $-\log(1 - F_R(\lVert z \rVert)) = -\log P(R \ge \lVert z \rVert)$, the negative log HDR p-value, computed directly as an upper tail in log space (float64) | radial base with a CDF |
+
+**High dimensions: use `hdr_tail`, not `hdr`.** The latent norm concentrates on
+a thin shell (around $\sqrt{d}$ for a Gaussian base), so a moderately larger
+norm already pushes $F_R$ to within float64 resolution of 1: for $d = 784$
+(MNIST) the chi CDF is exactly `1.0` from $\lVert z \rVert \approx 36$ on,
+while typical norms are about 28. All clear anomalies then get the score
+`1.0`, and the ties collapse the AUROC (issue #107). `hdr_tail` uses the
+norm law's `log_sf` (e.g. $\log Q(d/2, r^2/2)$ for the Gaussian base) and stays
+finite and strictly increasing in the norm wherever the norm density is
+positive and $F_R$ is above the float64 underflow ($\approx 10^{-300}$), so it
+ranks like `latent_norm`. A NaN latent gives a NaN score (the detection
+metrics then raise), an infinite one `+inf`. A `TabulatedNorm` without a tail
+has no mass beyond its last knot; there `log_sf` returns a finite, strictly
+decreasing surrogate (about $-700 - \kappa \log(r / r_{\mathrm{last}})$), a
+tie-breaker rather than a probability.
 
 ```python
 import torch

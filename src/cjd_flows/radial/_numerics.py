@@ -11,6 +11,7 @@ underflow because everything is computed with ``logsumexp``.
 
 from __future__ import annotations
 
+import functools
 import math
 from typing import Callable, NamedTuple, Tuple
 
@@ -219,6 +220,187 @@ def bisect_increasing(
             a = torch.where(below, m, a)
             b = torch.where(below, b, m)
         return 0.5 * (a + b)
+
+
+# ------------------------------------------------------------------ upper tails
+# Survival functions in log space, used by ``NormDistribution.log_sf`` and the
+# ``hdr_tail`` anomaly score (issue #107). Everything runs in float64.
+
+_CF_TINY = 1e-300  # guard of the modified Lentz algorithm (Numerical Recipes, Sec. 5.2)
+_CF_EPS = 1e-15
+_CF_MAX_ITER = 20000
+#: Below this value ``torch.special.gammaincc`` is replaced by the continued fraction
+#: (it underflows to 0 at about 1e-308; the margin keeps its relative accuracy).
+_GAMMAINCC_SWITCH = 1e-250
+
+
+def _cf_guard(x: Tensor) -> Tensor:
+    return torch.where(x.abs() < _CF_TINY, torch.full_like(x, _CF_TINY), x)
+
+
+def _log_cf_gamma(a: Tensor, x: Tensor) -> Tensor:
+    """``log`` of the continued fraction of ``Γ(a, x) e^x x^{-a}`` (``x > a`` recommended).
+
+    Even contraction of DLMF 8.9.2 (Legendre's continued fraction)::
+
+        Γ(a, x) = e^{-x} x^a / (x + 1 - a - 1 (1 - a) / (x + 3 - a - 2 (2 - a) / (x + 5 - a - ...))),
+
+    evaluated with the modified Lentz algorithm, vectorized; converged entries
+    are frozen. Converges quickly for ``x > a + 1``.
+    """
+    b = x + 1.0 - a
+    c = torch.full_like(x, 1.0 / _CF_TINY)
+    d = 1.0 / _cf_guard(b)
+    h = d
+    done = torch.zeros_like(x, dtype=torch.bool)
+    for i in range(1, _CF_MAX_ITER + 1):
+        an = -i * (i - a)
+        b = b + 2.0
+        d = 1.0 / _cf_guard(an * d + b)
+        c = _cf_guard(b + an / c)
+        delta = d * c
+        h = torch.where(done, h, h * delta)
+        done = done | ((delta - 1.0).abs() < _CF_EPS)
+        if i % 8 == 0 and bool(done.all()):
+            break
+    return torch.log(h)
+
+
+def log_gammaincc(a: Tensor, x: Tensor) -> Tensor:
+    """``log Q(a, x)``, the log of the regularized upper incomplete gamma function, in float64.
+
+    ``Q(a, x) = Γ(a, x) / Γ(a)`` is the survival function of ``Gamma(a, 1)``.
+    For ``x <= a`` it is ``log1p(-P(a, x))`` (``Q`` is not small there); for
+    ``x > a`` it is ``log(torch.special.gammaincc(a, x))`` while that is above
+    ``1e-250`` and the continued fraction of DLMF 8.9.2 (see
+    :func:`_log_cf_gamma`) beyond, ``-x + a log x - log Γ(a) + log CF``, which
+    stays finite and accurate far beyond the float64 underflow of ``Q``.
+
+    Args:
+        a: shape parameter ``> 0`` (broadcast with ``x``).
+        x: argument ``>= 0``.
+
+    Returns:
+        ``log Q(a, x)`` (float64, broadcast shape): ``0`` at ``x = 0`` and
+        ``-inf`` at ``x = inf``.
+    """
+    a = torch.as_tensor(a, dtype=torch.float64, device=x.device)
+    a, x = torch.broadcast_tensors(a, x.to(torch.float64))
+    lower = x <= a
+    q = torch.special.gammaincc(a, x)
+    out = torch.where(lower, torch.log1p(-torch.special.gammainc(a, x)), torch.log(q))
+    need = ~lower & (q < _GAMMAINCC_SWITCH) & torch.isfinite(x)
+    if bool(need.any()):
+        aa, xx = a[need], x[need]
+        cf = -xx + aa * torch.log(xx) - torch.lgamma(aa) + _log_cf_gamma(aa, xx)
+        out = out.masked_scatter(need, cf)
+    return torch.where(torch.isinf(x), torch.full_like(out, -math.inf), out)
+
+
+def _log_cf_beta(a: Tensor, b: Tensor, x: Tensor) -> Tensor:
+    """``log`` of the continued fraction of DLMF 8.17.22 for ``I_x(a, b)``.
+
+    ``I_x(a, b) = x^a (1 - x)^b / (a B(a, b)) · 1 / (1 + d_1 / (1 + d_2 / (1 + ...)))``
+    with ``d_{2m} = m (b - m) x / ((a + 2m - 1)(a + 2m))`` and
+    ``d_{2m+1} = -(a + m)(a + b + m) x / ((a + 2m)(a + 2m + 1))`` (DLMF 8.17.23),
+    evaluated with the modified Lentz algorithm. Converges rapidly for
+    ``x < (a + 1) / (a + b + 2)``.
+    """
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c = torch.ones_like(x)
+    d = 1.0 / _cf_guard(1.0 - qab * x / qap)
+    h = d
+    done = torch.zeros_like(x, dtype=torch.bool)
+    for m in range(1, _CF_MAX_ITER + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 / _cf_guard(1.0 + aa * d)
+        c = _cf_guard(1.0 + aa / c)
+        h = torch.where(done, h, h * d * c)
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 / _cf_guard(1.0 + aa * d)
+        c = _cf_guard(1.0 + aa / c)
+        delta = d * c
+        h = torch.where(done, h, h * delta)
+        done = done | ((delta - 1.0).abs() < _CF_EPS)
+        if m % 8 == 0 and bool(done.all()):
+            break
+    return torch.log(h)
+
+
+def log_betainc(a: Tensor, b: Tensor, log_x: Tensor, log_1mx: Tensor) -> Tensor:
+    """``log I_x(a, b)``, the log of the regularized incomplete beta function, in float64.
+
+    ``x`` is passed as ``log x`` and ``log(1 - x)`` so that neither ``x`` nor
+    ``1 - x`` is rounded to ``0`` or ``1``. For ``x < (a + 1) / (a + b + 2)``
+    the continued fraction of DLMF 8.17.22 is used directly (no cancellation,
+    finite for tiny ``x``); otherwise ``log1p(-I_{1-x}(b, a))`` (DLMF 8.17.4),
+    where ``I_x(a, b)`` is not small.
+
+    Args:
+        a, b: parameters ``> 0`` (broadcast with ``log_x``).
+        log_x: ``log x`` with ``0 <= x <= 1``.
+        log_1mx: ``log(1 - x)``.
+
+    Returns:
+        ``log I_x(a, b)`` (float64, broadcast shape).
+    """
+    dev = log_x.device
+    a = torch.as_tensor(a, dtype=torch.float64, device=dev)
+    b = torch.as_tensor(b, dtype=torch.float64, device=dev)
+    a, b, lx, l1x = torch.broadcast_tensors(a, b, log_x.to(torch.float64), log_1mx.to(torch.float64))
+    x, x1 = torch.exp(lx), torch.exp(l1x)
+    lbeta = torch.lgamma(a) + torch.lgamma(b) - torch.lgamma(a + b)
+    direct = x < (a + 1.0) / (a + b + 2.0)
+    out = torch.zeros_like(x)
+    if bool(direct.any()):
+        a_, b_, m = a[direct], b[direct], direct
+        val = a_ * lx[m] + b_ * l1x[m] - torch.log(a_) - lbeta[m] + _log_cf_beta(a_, b_, x[m])
+        out = out.masked_scatter(m, val)
+    flip = ~direct
+    if bool(flip.any()):
+        a_, b_, m = a[flip], b[flip], flip
+        log_j = b_ * l1x[m] + a_ * lx[m] - torch.log(b_) - lbeta[m] + _log_cf_beta(b_, a_, x1[m])
+        out = out.masked_scatter(m, torch.log1p(-torch.exp(log_j).clamp(max=1.0)))
+    return out
+
+
+@functools.lru_cache(maxsize=8)
+def _laguerre_nodes(n: int) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
+    import numpy as np
+
+    u, w = np.polynomial.laguerre.laggauss(n)
+    keep = w > 0
+    return tuple(u[keep].tolist()), tuple(np.log(w[keep]).tolist())
+
+
+def log_exp_tail_integral(
+    log_g: Callable[[Tensor], Tensor], s: Tensor, rate: Tensor, n_nodes: int = 64
+) -> Tensor:
+    """``log ∫_0^∞ exp(log_g(s, t)) dt`` by exponentially tilted Gauss–Laguerre quadrature.
+
+    With any ``rate λ > 0`` the substitution ``t = u / λ`` gives
+    ``∫_0^∞ g(t) dt = λ^{-1} ∫_0^∞ e^{-u} [e^{u} g(u / λ)] du``; choosing ``λ``
+    as the local decay rate of ``g`` at ``t = 0`` makes the bracket slowly
+    varying, so ``n_nodes`` Gauss–Laguerre nodes integrate it accurately also
+    when ``g`` decays very fast (far tails).
+
+    Args:
+        log_g: ``(s, t) -> log g`` for float64 ``s`` and ``t`` of shape ``(B, n)``.
+        s: float64 query points ``(B,)``.
+        rate: tilt ``λ > 0`` per query ``(B,)``.
+        n_nodes: number of Gauss–Laguerre nodes.
+
+    Returns:
+        ``(B,)`` float64.
+    """
+    u_t, lw_t = _laguerre_nodes(int(n_nodes))
+    u = torch.tensor(u_t, dtype=torch.float64, device=s.device)
+    lw = torch.tensor(lw_t, dtype=torch.float64, device=s.device)
+    lam = rate.to(torch.float64).unsqueeze(-1)
+    t = u / lam
+    vals = log_g(s.unsqueeze(-1).expand_as(t), t)
+    return torch.logsumexp(lw + u + vals, dim=-1) - torch.log(lam.squeeze(-1))
 
 
 def inverse_trigamma(y: float, n_iter: int = 50) -> float:

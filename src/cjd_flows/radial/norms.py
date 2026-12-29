@@ -8,6 +8,8 @@ the ambient dimension ``d`` and norm exponent ``p`` and provides
   radial distribution at any point of norm ``r``,
 * ``sample`` / ``rsample`` (reparameterized w.r.t. all parameters except
   mixture weights), ``cdf``, ``icdf``,
+* ``log_sf(r)`` = ``log P(R >= r)``, computed directly as an upper tail in
+  float64 (finite far beyond the point where ``1 - cdf`` rounds to ``0``),
 * ``profile_is_monotone(d)`` -- whether ``h`` is non-increasing, i.e. whether
   upper density level sets are balls.
 
@@ -42,6 +44,9 @@ from ._numerics import (
     bisect_increasing,
     inverse_trigamma,
     lgamma,
+    log_betainc,
+    log_exp_tail_integral,
+    log_gammaincc,
     log_panel_integrals,
     logcumsumexp,
     make_table,
@@ -206,6 +211,47 @@ class NormDistribution(nn.Module):
         """``P(R <= r)``."""
         return table_cdf(self.grid_table(), safe_log(_tensor(r, self._ref)))
 
+    def log_sf(self, r: Tensor) -> Tensor:
+        """``log P(R >= r)``, the log survival function, computed in float64.
+
+        Subclasses compute it directly as an upper tail in log space (see
+        :meth:`log_sf_log_radius`), so it stays finite and strictly decreasing
+        where ``1 - cdf(r)`` rounds to ``0``, e.g. for the norm of a
+        high-dimensional latent (issue #107). ``r <= 0`` gives ``0``,
+        ``r = +inf`` gives ``-inf`` and a NaN radius gives NaN (so a non-finite
+        latent is not silently scored as the most typical point). Meant
+        for evaluation (anomaly scores, p-values); like :meth:`cdf` of the
+        gamma-type laws it is not differentiable w.r.t. every parameter
+        (``torch.special.gammaincc`` has no gradient in its shape argument).
+
+        Args:
+            r: radii, any shape and dtype.
+
+        Returns:
+            float64 tensor of the shape of ``r`` on the module's device (float64
+            also for a float32 module: the tail values must resolve the ranking
+            of nearby radii).
+        """
+        r64 = torch.as_tensor(r).to(device=self._device, dtype=torch.float64)
+        out = self.log_sf_log_radius(safe_log(r64))
+        out = torch.where(r64 > 0, out, torch.zeros_like(out))
+        out = torch.where(torch.isposinf(r64), torch.full_like(out, -math.inf), out)
+        # NaN compares False with 0 above; propagate it instead of returning 0
+        return torch.where(torch.isnan(r64), r64, out)
+
+    def log_sf_log_radius(self, s: Tensor) -> Tensor:
+        """``log P(log R >= s)`` for float64 ``s`` (float64 result).
+
+        The default is ``log1p(-cdf(e^s))``. **It saturates**: where the CDF
+        rounds to ``1`` (above ``1 - 2^-53`` in float64, ``1 - 2^-24`` in
+        float32) it returns ``-inf``, so it is accurate only in the bulk and
+        moderate upper tail. Every built-in subclass overrides it with a tail
+        that is computed directly in log space.
+        """
+        s = s.to(torch.float64)
+        cdf = self.cdf(torch.exp(s).to(self._dtype)).to(torch.float64).clamp(0.0, 1.0)
+        return torch.log1p(-cdf)
+
     def icdf(self, q: Tensor) -> Tensor:
         """Quantile function (inverse of :meth:`cdf`)."""
         return torch.exp(table_icdf(self.grid_table(), _tensor(q, self._ref)))
@@ -366,6 +412,25 @@ class GeneralizedGammaMixture(NormDistribution):
         z = torch.exp(b * (safe_log(r).unsqueeze(-1) - self.log_theta))
         conc = (a / b).expand_as(z)
         return (self.weights * torch.special.gammainc(conc, z)).sum(-1).clamp(0.0, 1.0)
+
+    def log_sf_log_radius(self, s: Tensor) -> Tensor:
+        """``log Σ_k π_k Q(a_k/β_k, (r/θ_k)^{β_k})`` (log-sum-exp over the components).
+
+        ``Q`` is the regularized upper incomplete gamma function, evaluated in
+        log space by :func:`~cjd_flows.radial._numerics.log_gammaincc` (Legendre's
+        continued fraction, DLMF 8.9.2, where ``Q`` underflows). Where the CDF
+        ``F = Σ_k π_k P(a_k/β_k, ·)`` is below ``1/2`` the result is
+        ``log1p(-F)``: the log-sum-exp of terms ``≈ log π_k`` would round every
+        ``F ≲ 1e-16`` to the same value.
+        """
+        log_a, log_b = self._shape_params()
+        a, b = log_a.double().exp(), log_b.double().exp()
+        x = torch.exp(b * (s.to(torch.float64).unsqueeze(-1) - self.log_theta.double()))
+        log_w = torch.log_softmax(self.logits.double(), -1)
+        lq = log_gammaincc(a / b, x)
+        out = torch.logsumexp(log_w + lq, dim=-1)
+        cdf = (log_w.exp() * torch.special.gammainc((a / b).expand_as(x), x)).sum(-1)
+        return torch.where(cdf < 0.5, torch.log1p(-cdf.clamp(0.0, 0.5)), out)
 
     def icdf(self, q: Tensor) -> Tensor:
         return self._icdf_bisection(q)
@@ -592,6 +657,18 @@ class LogNormalMixture(NormDistribution):
         z = (s.unsqueeze(-1) - self.mu) / self.sigma
         return (self.weights * torch.special.ndtr(z)).sum(-1)
 
+    def log_sf_log_radius(self, s: Tensor) -> Tensor:
+        """``log Σ_k π_k Φ(-(s - μ_k)/σ_k)`` with ``log Φ`` from ``torch.special.log_ndtr``.
+
+        Where the CDF ``F = Σ_k π_k Φ(z_k)`` is below ``1/2`` the result is
+        ``log1p(-F)``, which resolves small ``F`` (the log-sum-exp does not).
+        """
+        z = (s.to(torch.float64).unsqueeze(-1) - self.mu.double()) / self.sigma.double()
+        log_w = torch.log_softmax(self.logits.double(), -1)
+        out = torch.logsumexp(log_w + torch.special.log_ndtr(-z), dim=-1)
+        cdf = (log_w.exp() * torch.special.ndtr(z)).sum(-1)
+        return torch.where(cdf < 0.5, torch.log1p(-cdf.clamp(0.0, 0.5)), out)
+
     def icdf(self, q: Tensor) -> Tensor:
         if self.n_components == 1:
             q = _tensor(q, self._ref)
@@ -689,6 +766,19 @@ class StudentTNorm(NormDistribution):
         alpha, bp, log_x, lbeta = self._terms(s)
         const = -self.d * self.log_theta - alpha * self.log_df - lbeta + math.log(self.beta) - self.log_dV
         return const - (alpha + bp) * F.softplus(log_x)
+
+    def log_sf_log_radius(self, s: Tensor) -> Tensor:
+        """``log P(X >= x) = log I_w(β', α)`` with ``X ~ BetaPrime(α, β')``, ``w = 1/(1 + x)``.
+
+        The regularized incomplete beta function is evaluated by the continued
+        fraction of DLMF 8.17.22 (:func:`~cjd_flows.radial._numerics.log_betainc`),
+        with ``log w = -softplus(log x)`` and ``log(1 - w) = -softplus(-log x)``,
+        so the polynomial tail ``∝ x^{-β'}`` stays finite for any radius.
+        """
+        alpha = self.d / self.beta
+        bp = self.df.double() / self.beta
+        log_x = self.beta * (s.to(torch.float64) - self.log_theta.double()) - self.log_df.double()
+        return log_betainc(bp, alpha, -F.softplus(log_x), -F.softplus(-log_x))
 
     def rsample(self, sample_shape: ShapeLike = ()) -> Tensor:
         shape = as_shape(sample_shape)
@@ -797,6 +887,45 @@ class KhinchineNorm(NormDistribution):
         s = safe_log(r)
         return (self.mixing.cdf(r) + torch.exp(self.log_prob_log_radius(s) - math.log(self.d))).clamp(0.0, 1.0)
 
+    def log_sf_log_radius(self, s: Tensor) -> Tensor:
+        """``log P(log R >= s)`` from the survival function of the mixing law.
+
+        With ``log R = log C - E/d`` and ``E ~ Exp(1)``,
+        ``P(log R >= s) = ∫_0^∞ e^{-e} S_C(s + e/d) de`` (``S_C``: survival
+        function of ``log C``, i.e. ``mixing.log_sf_log_radius``). The integral
+        has a positive integrand (unlike ``S_C(r) - p_{log R}(s)/d``, which
+        cancels in the tail) and is evaluated by Gauss–Laguerre quadrature
+        tilted by the local decay rate ``1 + h_C(s)/d`` of the integrand
+        (``h_C = -d log S_C / ds``, the hazard rate of ``log C``, from a
+        central difference), so it is accurate in the bulk
+        and in the far tail. Below the median of ``R`` (where ``S_C`` can stay
+        close to ``1`` over a long range of ``e``, a step that the quadrature
+        resolves poorly) ``log1p(-cdf)`` is used instead; it does not cancel
+        there because the closed-form CDF is a sum of positive terms.
+        """
+        s = s.to(torch.float64)
+        shape, flat = s.shape, s.reshape(-1)
+        mix, d = self.mixing, self.d
+        cdf = self.cdf(torch.exp(flat).to(self._dtype)).to(torch.float64)
+        low = cdf <= 0.5
+        out = torch.log1p(-cdf.clamp(0.0, 0.5))
+        if bool(low.all()):
+            return out.reshape(shape)
+        up = flat[~low]
+        with torch.no_grad():  # the tilt only affects the accuracy, not the value of the identity
+            # hazard of log C = -d/ds log S_C, by a central difference of the float64 log_sf
+            # (independent of the mixing's dtype, finite where its density underflows)
+            h = 1e-5
+            lsf = mix.log_sf_log_radius(torch.cat([up - h, up + h])).reshape(2, -1)
+            hazard = (lsf[0] - lsf[1]) / (2 * h)
+            rate = 1.0 + torch.nan_to_num(hazard, nan=0.0, posinf=1e300).clamp(0.0, 1e300) / d
+
+        def log_g(s_: Tensor, e: Tensor) -> Tensor:
+            return -e + mix.log_sf_log_radius((s_ + e / d).reshape(-1)).reshape(e.shape)
+
+        out = out.masked_scatter(~low, log_exp_tail_integral(log_g, up, rate, n_nodes=128))
+        return out.reshape(shape)
+
     def icdf(self, q: Tensor) -> Tensor:
         return self._icdf_bisection(q)
 
@@ -900,6 +1029,21 @@ class SplineNorm(NormDistribution):
         y, _ = self._to_y(safe_log(_tensor(r, self._ref)))
         return self._base_cdf(y)
 
+    def log_sf_log_radius(self, s: Tensor) -> Tensor:
+        """``log(1 - F_base(y))`` with ``y`` the spline image of ``s``, in float64.
+
+        ``log_ndtr(-y)`` for the normal base, ``-softplus(y)`` for the logistic
+        base. The spline is the identity outside ``[-B, B]``, so beyond the
+        spline domain the tail is the exact (affinely transformed) normal or
+        logistic tail: finite and strictly decreasing for every radius.
+        """
+        u = (s.to(torch.float64) - self.ref_loc) / self.ref_scale
+        v = (u - self.shift.double()) * torch.exp(-self.log_scale.double())
+        y, _ = rq_spline(
+            v, self.unnorm_widths.double(), self.unnorm_heights.double(), self.unnorm_derivatives.double(), self.bound
+        )
+        return torch.special.log_ndtr(-y) if self.base == "normal" else -F.softplus(y)
+
     def icdf(self, q: Tensor) -> Tensor:
         return torch.exp(self._from_y(self._base_icdf(_tensor(q, self._ref))))
 
@@ -990,13 +1134,126 @@ class MonotoneProfileNorm(NormDistribution):
         return self._locations()[0]
 
     def phi(self, s: Tensor) -> Tensor:
-        """``φ(e^s)`` (increasing in ``s``)."""
-        beta = self.log_beta.exp()
-        base = torch.exp(beta * (s - self.log_theta))
+        """``φ(e^s)`` (increasing in ``s``), in the dtype of ``s``."""
+        dt = s.dtype
+        beta = self.log_beta.to(dt).exp()
+        base = torch.exp(beta * (s - self.log_theta.to(dt)))
         u = (s - self.ref_loc) / self.ref_scale
         w = self.ramp_width
-        ramps = F.softplus((u.unsqueeze(-1) - self.ramp_centers) / w) * w
-        return base + self.ramp_slope * (ramps * F.softplus(self.ramp_logits)).sum(-1)
+        ramps = F.softplus((u.unsqueeze(-1) - self.ramp_centers.to(dt)) / w) * w
+        return base + self.ramp_slope * (ramps * F.softplus(self.ramp_logits.to(dt))).sum(-1)
+
+    def _phi_prime(self, s: Tensor) -> Tensor:
+        """``dφ(e^s)/ds`` (positive), in the dtype of ``s``."""
+        dt = s.dtype
+        beta = self.log_beta.to(dt).exp()
+        base = beta * torch.exp(beta * (s - self.log_theta.to(dt)))
+        u = (s - self.ref_loc) / self.ref_scale
+        slopes = torch.sigmoid((u.unsqueeze(-1) - self.ramp_centers.to(dt)) / self.ramp_width) / self.ref_scale
+        return base + self.ramp_slope * (slopes * F.softplus(self.ramp_logits.to(dt))).sum(-1)
+
+    def _log_upper_integral(self, s: Tensor) -> Tensor:
+        """``log ∫_s^∞ exp(ℓ(σ)) dσ`` with ``ℓ = -φ + d σ``, for float64 ``s`` above the mode.
+
+        ``ℓ`` is concave (``φ`` is convex in ``s``), so beyond the mode it
+        decays at least at the rate ``λ = φ'(s) - d > 0``; the integral is a
+        Gauss–Laguerre quadrature tilted by ``λ``.
+        """
+        d = self.d
+        with torch.no_grad():
+            rate = (self._phi_prime(s) - d).clamp_min(1e-3)
+
+        def log_g(s_: Tensor, t: Tensor) -> Tensor:
+            sig = s_ + t
+            return -self.phi(sig) + d * sig
+
+        return log_exp_tail_integral(log_g, s, rate)
+
+    def _log_lower_integral(self, s: Tensor) -> Tensor:
+        """``log ∫_{-∞}^s exp(ℓ(σ)) dσ`` for float64 ``s`` below the mode.
+
+        Mirror image of :meth:`_log_upper_integral`: below the mode ``ℓ``
+        increases at least at the rate ``d - φ'(s) > 0`` towards ``s``.
+        """
+        d = self.d
+        with torch.no_grad():
+            rate = (d - self._phi_prime(s)).clamp_min(1e-3)
+
+        def log_g(s_: Tensor, t: Tensor) -> Tensor:
+            sig = s_ - t
+            return -self.phi(sig) + d * sig
+
+        return log_exp_tail_integral(log_g, s, rate)
+
+    def log_sf_log_radius(self, s: Tensor) -> Tensor:
+        """``log P(log R >= s)`` from the exact (unnormalized) density, in float64.
+
+        The log-density ``ℓ(s) = -φ(e^s) + d s`` (unnormalized) is known in
+        closed form and concave. Above a switch node ``s*`` past the mode
+        (the first grid node where ``ℓ`` has dropped by 8 below its maximum, a
+        few radial standard deviations into the upper tail) the exact density is
+        integrated by Gauss–Laguerre quadrature tilted by the decay rate
+        ``φ'(s) - d``, so the tail is accurate, finite and strictly decreasing
+        for every radius. Below ``s*`` the survival mass is the
+        exponential-linear panel sum of the float64 support grid up to ``s*``
+        (a suffix sum plus the partial panel above ``s``, no ``1 - cdf``
+        cancellation) plus the quadrature from ``s*`` on; both pieces meet
+        continuously at ``s*``. The mass below the grid (``< e^{-60}``) is the
+        mirrored quadrature :meth:`_log_lower_integral`. The normalizer is the
+        sum of all pieces; like :meth:`log_normalizer` it carries the error of
+        the grid rule, so the survival probability has a relative error of
+        about ``1e-5`` (an absolute error of the log), also in the far tail.
+
+        Lower tail. Where the CDF is below ``1/2`` the result is
+        ``log1p(-F)`` with ``F`` formed from the *prefix* sums (lower
+        quadrature, full panels below ``s`` and the partial panel up to ``s``),
+        so small CDF values are resolved (a survival sum near the total would
+        round to the same value for every ``F ≲ 1e-16``). The result is thus
+        strictly decreasing wherever ``F`` is above the float64 underflow;
+        ``s = +inf`` gives ``-inf``.
+        """
+        s = s.to(torch.float64)
+        shape, flat = s.shape, s.reshape(-1)
+        lo, top = self._support()
+        nodes_all = torch.linspace(lo, top, self.n_grid, dtype=torch.float64, device=flat.device)
+        ell_all = -self.phi(nodes_all) + self.d * nodes_all
+        with torch.no_grad():
+            e_det = ell_all.detach()
+            k_max = int(torch.argmax(e_det))
+            below = torch.nonzero(e_det[k_max:] <= e_det[k_max] - 8.0).flatten()
+            k_star = max(k_max + int(below[0]) if below.numel() else self.n_grid - 1, 1)
+        nodes, ell = nodes_all[: k_star + 1], ell_all[: k_star + 1]
+        hi = float(nodes[-1])
+        panels = log_panel_integrals(nodes, ell)
+        tail_hi = self._log_upper_integral(nodes[-1:])
+        tail_lo = self._log_lower_integral(nodes[:1])
+        # suffix[j] = log(Σ_{i >= j} panel_i + tail), j = 0..n-1 (suffix[n-1] = tail only)
+        suffix = logcumsumexp(torch.cat([panels, tail_hi]).flip(0), 0).flip(0)
+        # prefix[j] = log(lower tail + Σ_{i < j} panel_i), j = 0..n-1
+        prefix = logcumsumexp(torch.cat([tail_lo, panels]), 0)
+        log_total = torch.logaddexp(tail_lo[0], suffix[0])
+
+        n = nodes.shape[0]
+        idx = (searchsorted_right(nodes, flat.detach()) - 1).clamp(0, n - 2)
+        s0, s1 = nodes[idx], nodes[idx + 1]
+        t = ((flat - s0) / (s1 - s0)).clamp(0.0, 1.0)
+        ell_s = ell[idx] + t * (ell[idx + 1] - ell[idx])
+        lo_node = torch.minimum(torch.maximum(flat, s0), s1)
+        partial = log_panel_integrals(torch.stack([lo_node, s1], -1), torch.stack([ell_s, ell[idx + 1]], -1)).squeeze(-1)
+        inside = torch.logaddexp(partial, suffix[idx + 1]) - log_total
+        partial_lo = log_panel_integrals(torch.stack([s0, lo_node], -1), torch.stack([ell[idx], ell_s], -1)).squeeze(-1)
+        log_cdf = torch.logaddexp(prefix[idx], partial_lo) - log_total
+        below_grid = flat < lo
+        if bool(below_grid.any()):
+            log_cdf = log_cdf.masked_scatter(below_grid, self._log_lower_integral(flat[below_grid]) - log_total)
+        low = log_cdf < -math.log(2.0)
+        lower = torch.log1p(-torch.exp(log_cdf.clamp(max=-math.log(2.0))))
+        out = torch.where(low, lower, inside)
+        above = flat > hi
+        if bool(above.any()):
+            out = out.masked_scatter(above, self._log_upper_integral(flat[above]) - log_total)
+        out = torch.where(torch.isposinf(flat), torch.full_like(out, -math.inf), out)
+        return out.reshape(shape)
 
     def _support(self) -> Tuple[float, float]:
         with torch.no_grad():
