@@ -8,6 +8,44 @@ uses [semantic versioning](https://semver.org/).
 
 ### Added
 
+- **Certified Lipschitz conditioner** (`LipschitzMLP` and `SandwichLayer` in
+  `cjd_flows.conditioners`, Wang and Manchester, ICML 2023,
+  arXiv:2301.11526): sandwich layers
+  `h -> sqrt(2) A^T Psi act(sqrt(2) Psi^{-1} B h + b)` with a Cayley
+  parameterization, 1-Lipschitz for all parameter values (activations
+  slope-restricted in `[0, 1]`: ReLU, LeakyReLU, tanh, ELU). The network is
+  `gamma`-Lipschitz in the joint input `(x, context)` by construction
+  (`gamma` in `[1e-6, 100]`, so that couplings stay invertible in float32;
+  stored in the state_dict); the output gain `tanh(theta)` is zero at
+  initialization (identity couplings) and bounded by 1, and
+  `lipschitz_upper_bound` returns `gamma * |gain|`. Additive couplings with
+  this conditioner are `(1 + gamma)`-bi-Lipschitz with log-determinant 0.
+  `to_sequential()` materializes an equivalent solve-free stack (piecewise
+  affine with ReLU) for verification; `freeze()` /
+  `freeze_conditioners` give solve-free copies, which `to_onnx` (with
+  `freeze_linear=True`, the default) uses so flows with this conditioner
+  can be exported. The Cayley transform is evaluated in float64 (float32
+  loses the identity in `I + Y^T Y` for large `Y`; on `mps`, which has no
+  float64, on the CPU). The snapshot uses exactly the per-layer weights of
+  the forward pass (`Linear(sqrt(2) Psi_k^{-1} B_k, b_k) -> act ->
+  Linear(sqrt(2) A_k^T Psi_k)`, computed in float64 and cast once), after
+  the input scaling `sqrt(gamma)` (`ElementwiseAffine`, a buffer in the
+  state_dict; ONNX `Mul`). It does not merge across layers as Eq. 8 of the
+  paper does, which overflowed, underflowed or silently dropped terms in
+  float32 for extreme `d`, and does not keep `exp(+-d_k)` as separate
+  scalings, which overflow where a small Cayley entry keeps the live
+  weights finite. It evaluates the same products as the live network and
+  so is finite wherever that is; a weight that is not finite in the
+  parameter dtype raises `ValueError`. The float64 buffers `gamma_` / `bound_` (zero-dimensional;
+  a loaded value of another shape, non-finite or out of range raises
+  `ValueError` and changes nothing) stay float64 under
+  `.half()` / `.float()` and are never passed to the conversion function, so
+  modules (and flows containing them) can be moved to `mps`, where the
+  buffers stay on the CPU. Activation modules are copied (into the layers and into
+  snapshots). Snapshots have `requires_grad=False`, the
+  frozen copy stores its bound in the state_dict (`bound_`, float64; a loaded
+  value that is not finite or outside `[0, 100]` raises `ValueError`), and a
+  conditioner shared by several couplings is frozen under every alias.
 - **Sobolev tests of directional uniformity and a spherical-symmetry test**
   in `RadialFlowEvaluator` (#148). `rayleigh_test` (mean direction,
   Paindaveine and Verdebout, Bernoulli 2016) and `bingham_test` (anisotropy,
@@ -130,6 +168,14 @@ uses [semantic versioning](https://semver.org/).
   `frontier_log_volume` (exact volume) and `SuperLevelSetRegion` (marginal or
   PAC conformal calibration of `G/q`, `contains`, `log_volume(context)`,
   uniform `sample`). Vector data only; no union of regions yet.
+
+### Fixed
+
+- Conditioners with context (`MLP`, `ConvNet`, `LipschitzMLP`, MADE, Jet
+  and the autoregressive layers, via `_prepare_context`) no longer branch in
+  Python on the context size: a graph traced with batch size 1 (the default
+  example of `to_onnx`) now also accepts a larger batch with a `(B, c)`
+  context instead of failing in a fixed `reshape(1, c)`.
 
 ### Security
 
