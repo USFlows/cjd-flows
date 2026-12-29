@@ -293,7 +293,136 @@ def VeriFlow(
     )
 
 
-__all__ = ["USFlow", "VeriFlow", "make_base", "BASES"]
+@register_builder
+def TransformerFlow(
+    event_shape: ShapeLike,
+    *,
+    patch_size: int = 2,
+    blocks: int = 4,
+    embed_dim: int = 256,
+    depth: int = 4,
+    num_heads: Optional[int] = None,
+    mlp_ratio: float = 4.0,
+    scale: bool = False,
+    clamp: Optional[float] = 0.5,
+    context_dim: int = 0,
+    shift: Optional[str] = "coordinate",
+    global_scale: bool = True,
+    base: Union[str, BaseDistribution] = "gaussian",
+    p: float = 2.0,
+    n_components: int = 4,
+) -> Flow:
+    """Builds a TarFlow-like, uniformly scaling transformer flow.
+
+    The architecture follows TarFlow (Zhai et al., "Normalizing Flows are Capable
+    Generative Models", 2024, arXiv:2412.06329): the data are cut into patches
+    (tokens) and passed through a stack of causal-transformer autoregressive
+    layers whose direction alternates (TarFlow reverses the token order between
+    blocks)::
+
+        [Patchify,] TA_1, TA_2 (reverse), TA_3, ..., TA_blocks, Shift, GlobalScale
+
+    with ``TA_i`` a :class:`~cjd_flows.bijections.TransformerAutoregressive`.
+    Unlike TarFlow, the per-token scales (``scale=True``) are centred, so every
+    layer has ``log|det J| = 0`` and only :class:`GlobalScale` changes the
+    volume: ``log|det J|`` of the flow is a single constant.
+
+    Inputs: images ``(C, H, W)`` (or more spatial axes) are patchified into
+    ``prod(S_i / patch_size)`` tokens of ``patch_size^k * C`` features. Event
+    shapes with exactly two dimensions are always token data ``(N, D)``: they are
+    used as they are and ``patch_size`` is ignored (a 1-D signal ``(C, L)`` is
+    *not* patchified; it is ``C`` tokens of ``L`` features). At least two tokens
+    are required (``ValueError`` otherwise), since a single token would make
+    every layer an input-independent affine map. Vectors ``(D,)`` are not
+    supported.
+
+    Channel mixing is deliberately left out: after :class:`Patchify` dim 1
+    indexes tokens, so a channel-wise layer would mix tokens. For the same
+    reason ``shift="channel"`` gives one offset per *token* (shared over the
+    features); the default ``"coordinate"`` gives one per entry.
+
+    The builder does not train. TarFlow trains with Gaussian noise added to the
+    data (``sigma`` about 0.05 for pixels in ``[-1, 1]``) and removes it from
+    samples with a score-based (Tweedie) step. Use the existing options::
+
+        from cjd_flows import fit
+        from cjd_flows.train import NoiseAugmentation, tweedie_denoise
+
+        flow = TransformerFlow((3, 32, 32), patch_size=4, blocks=4, embed_dim=128, depth=2)
+        fit(flow, images, noise=NoiseAugmentation("gaussian", sigma=0.05))
+        samples = tweedie_denoise(flow, flow.sample((16,)), sigma=0.05)
+
+    Args:
+        event_shape: ``(C, *spatial)`` images (at least 3 dimensions) or ``(N, D)``
+            token data (exactly 2 dimensions), with at least 2 tokens.
+        patch_size: patch side length (images only); every spatial size must be
+            divisible by it, otherwise ``ValueError``.
+        blocks: number of :class:`TransformerAutoregressive` layers (>= 1);
+            ``reverse`` alternates, starting with ``False``.
+        embed_dim: transformer width.
+        depth: transformer blocks per layer.
+        num_heads: attention heads (default ``max(1, embed_dim // 64)``).
+        mlp_ratio: token MLP hidden width / ``embed_dim``.
+        scale: add zero-sum log-scales per token (GIN-style TarFlow).
+        clamp: soft bound of the raw log-scale (``None`` disables it). With
+            ``scale=True`` the inverse (sampling) is sequential and multiplies
+            rounding errors by up to ``exp(2 * clamp)`` per token and layer, so
+            large values are ill-conditioned over many tokens. In float32 with
+            saturated log-scales, round trips of 64-256 tokens x 4 layers
+            were accurate to ~1e-5 at ``0.5`` over the seeds tried, but
+            could be wrong by O(1) at ``1.0`` and worse at ``2.0``. The
+            default is therefore ``0.5``; lower it further for longer
+            sequences, and check ``generate(transform(x))`` on trained models.
+        context_dim: dimension of an optional conditioning vector.
+        shift: ``"coordinate"``, ``"channel"`` (per token, see above) or
+            ``None``: learnable data-initialized :class:`Shift` before the scale.
+        global_scale: append a learnable scalar scale (the "uniform scaling").
+        base: base distribution name or instance, see :func:`make_base`.
+        p: norm of the radial base.
+        n_components: mixture components of the base (if applicable).
+
+    The options of the layer (``embed_dim``, ``depth``, ``num_heads``, ``clamp``,
+    ...) are validated by :class:`TransformerAutoregressive`.
+    """
+    from cjd_flows.bijections.autoregressive import TransformerAutoregressive
+    from cjd_flows.bijections.reshape import Patchify
+
+    shape = as_shape(event_shape)
+    if isinstance(blocks, bool) or not isinstance(blocks, int) or blocks < 1:
+        raise ValueError(f"blocks must be an integer >= 1, got {blocks!r}")
+    layers = []
+    if len(shape) == 2:
+        tokens = shape
+    elif len(shape) >= 3:
+        if isinstance(patch_size, bool) or not isinstance(patch_size, int) or patch_size < 1:
+            raise ValueError(f"patch_size must be an integer >= 1, got {patch_size!r}")
+        patchify = Patchify(shape, patch_size)  # raises ValueError if the sizes are not divisible
+        layers.append(patchify)
+        tokens = patchify.out_shape
+    else:
+        raise ValueError(f"event_shape must be (C, *spatial) images or (N, D) tokens, got {shape}")
+    if tokens[0] < 2:
+        raise ValueError(
+            f"the flow needs at least 2 tokens (each token is conditioned on the previous ones; "
+            f"with one token every layer is a constant affine map), got {tokens[0]} tokens "
+            f"from event_shape {shape} with patch_size {patch_size}"
+        )
+    for i in range(blocks):
+        layers.append(
+            TransformerAutoregressive(
+                tokens, embed_dim=embed_dim, depth=depth, num_heads=num_heads, mlp_ratio=mlp_ratio,
+                context_dim=context_dim, reverse=i % 2 == 1, scale=scale, clamp=clamp,
+            )
+        )
+    if shift is not None:
+        layers.append(Shift(tokens, per=shift))
+    if global_scale:
+        layers.append(GlobalScale(tokens))
+    return Flow(Chain(*layers), make_base(base, tokens, p=p, n_components=n_components),
+                context_dim=context_dim)
+
+
+__all__ = ["USFlow", "VeriFlow", "TransformerFlow", "make_base", "BASES"]
 
 # silence unused-import warnings for re-exported helpers
 _ = nn

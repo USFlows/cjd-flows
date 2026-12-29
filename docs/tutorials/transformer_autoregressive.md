@@ -35,6 +35,10 @@ x = torch.rand(8, 3, 16, 16) * 2 - 1
 print(flow.log_prob(x).shape)   # (8,)
 ```
 
+The builder {func}`~cjd_flows.models.TransformerFlow` does the same in one
+call (`TransformerFlow((3, 16, 16), patch_size=2, blocks=4, embed_dim=128, depth=2)`);
+see `examples/transformer_flow.py` for training with Gaussian noise.
+
 The output head of each layer is zero-initialized, so every layer starts as
 the identity.
 
