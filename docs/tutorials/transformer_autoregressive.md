@@ -35,6 +35,10 @@ x = torch.rand(8, 3, 16, 16) * 2 - 1
 print(flow.log_prob(x).shape)   # (8,)
 ```
 
+The builder {func}`~cjd_flows.models.TransformerFlow` does the same in one
+call (`TransformerFlow((3, 16, 16), patch_size=2, blocks=4, embed_dim=128, depth=2)`);
+see `examples/transformer_flow.py` for training with Gaussian noise.
+
 The output head of each layer is zero-initialized, so every layer starts as
 the identity.
 
@@ -53,6 +57,48 @@ flow.eval()
 with torch.no_grad():
     samples = flow.sample((4,))   # (4, 3, 16, 16)
 ```
+
+### Parallel sampling (Jacobi / GS-Jacobi)
+
+The inverse is also the fixed point of `x <- invert(z, params(x))`, where
+`params` is one causal parallel pass. `inverse(z, method="jacobi")` iterates
+over all tokens at once; `method="gauss_seidel"` processes blocks of
+`block_size` tokens in order with Jacobi inside each block (Liu and Qin,
+"Accelerate TarFlow Sampling with GS-Jacobi Iteration", arXiv:2505.12849).
+A block of `L` tokens is exact after at most `L` passes; the iteration stops
+earlier once the change falls below `tol`. If it has not converged within
+`max_iter`, the layer decodes sequentially and emits a `RuntimeWarning`.
+Early stopping only happens when no derivative is taken and never with
+`tol=0`: after `k` passes later tokens can already have the right value but
+not yet the right derivative. So when something requires grad (with autograd
+enabled), an input or parameter carries a forward-mode tangent
+(`torch.autograd.forward_ad`, also under `torch.no_grad()`), or a `torch.func`
+transform (`jvp`, `jacfwd`, `jacrev`, `grad`, ...) is active, every block runs
+its full length and derivatives through the parallel inverse are exact.
+Batched `torch.func.vmap` is not supported by the parallel methods (their
+convergence checks are data-dependent control flow, which `vmap` rejects);
+use `"sequential"` there or pass the batch directly.
+
+Select the method for every transformer layer of a flow with a context
+manager:
+
+```python
+from cjd_flows.bijections import transformer_inverse
+
+with torch.no_grad(), transformer_inverse("gauss_seidel", block_size=8):
+    samples = flow.sample((64,))
+```
+
+The parallel methods pay off on GPUs and for layers on which the iteration
+converges in few passes. On CPU, and in the worst case (`N` passes, likely
+with `scale=True`), the sequential default is faster. Measure on your model
+with `benchmarks/tarflow_sampling.py`. The parallel methods are not traceable
+(data-dependent stopping): under `torch.jit.trace`, ONNX export or
+`torch.export`, `inverse` falls back to sequential decoding, also inside
+`transformer_inverse`. It emits a `RuntimeWarning` where the tracer runs
+Python warnings (`torch.jit.trace`, ONNX export, the default non-strict
+`torch.export`); strict `torch.export` (`strict=True`, Dynamo) drops the
+warning, so the exported graph decodes sequentially without notice.
 
 ## Numerics of the inverse
 

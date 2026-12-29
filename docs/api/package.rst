@@ -17,6 +17,7 @@ The top-level package re-exports the most common objects:
        :class:`~cjd_flows.core.LikelihoodNotFittedWarning`
      - :doc:`core`
    * - :func:`~cjd_flows.models.USFlow`, :func:`~cjd_flows.models.VeriFlow`,
+       :func:`~cjd_flows.models.TransformerFlow`,
        :func:`~cjd_flows.models.make_base`
      - :doc:`models`
    * - :class:`~cjd_flows.radial.base.RadialBase`,

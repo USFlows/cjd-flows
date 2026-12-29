@@ -46,6 +46,51 @@ uses [semantic versioning](https://semver.org/).
   strictly decreasing tie-breaking surrogate there (phantom mass `e^{-700}`
   decaying like `(r / r_last)^{-κ}`) instead of tied `-inf` values.
 
+- **Release pipeline** (adapted from AutStr): the manual workflow
+  `prepare-release.yml` lets a release agent (Opus, sandboxed like the
+  implementation agent) turn "Unreleased" into the version section, check
+  README and docs and write an announcement; fixed steps set the version and
+  push `release/vX.Y.Z`. `release.yml` links the PR `develop` -> `main` once
+  the release PR is merged and creates a draft GitHub release from the merge
+  into `main`. `publish.yml` now uploads to PyPI when a GitHub release is
+  published (instead of on tag pushes). The process is described in
+  MISSION.md.
+
+- **Parallel sampling for `TransformerAutoregressive`** (GS-Jacobi, Liu and
+  Qin 2025, arXiv:2505.12849): `inverse(z, context, *, method="sequential" |
+  "jacobi" | "gauss_seidel", tol=None, max_iter=None, block_size=None)`.
+  Jacobi iterates `x <- invert(z, params(x))` over all tokens in parallel
+  from `x^0 = z`. Gauss-Seidel solves blocks of `block_size` tokens in order
+  (default `ceil(N / 8)`), with Jacobi inside each block and the keys and
+  values of finished blocks cached. Because the map is causal, a block of `L`
+  tokens is exact after `L` passes, also with `scale=True`. The iteration
+  stops early once `|x^{k+1} - x^k| <= tol (1 + |x^{k+1}|)` (default
+  `16 eps` of the dtype), but only when no derivative is taken: `tol=0` never
+  stops early, and when autograd is enabled and `z`, the context or a
+  parameter requires grad, when an input or parameter is a forward-mode dual
+  tensor (`torch.autograd.forward_ad`, also under `torch.no_grad()`), or
+  inside a `torch.func` transform (`jvp`, `jacfwd`, `jacrev`, ...), every block
+  runs its full length, so reverse- and forward-mode derivatives through the
+  parallel inverse are exact (an early stop can leave the right values with
+  wrong derivatives). Batched `torch.func.vmap` is not supported by the
+  parallel methods (data-dependent convergence checks). If it has not converged within `max_iter`, or
+  produces non-finite values, the layer decodes sequentially and emits a
+  `RuntimeWarning`. The context manager `cjd_flows.bijections.transformer_inverse`
+  selects the method for every such layer of a flow (`Flow.sample`,
+  `rsample`, `generate`). `"sequential"` stays the default and is unchanged.
+  Under `torch.jit.trace`, ONNX export or `torch.export` the parallel methods
+  fall back to sequential decoding (a trace would freeze the iteration
+  count), with a `RuntimeWarning` except under strict `torch.export`, whose
+  Dynamo tracer drops Python warnings. New benchmark script
+  `benchmarks/tarflow_sampling.py` (time, number of passes including the
+  cache-filling passes, fallback flag, round-trip error).
+- **`TransformerFlow` builder** (`cjd_flows.models`, also `cjd_flows.TransformerFlow`;
+  registered, so `save`/`load` rebuild it): TarFlow-like flow (Zhai et al. 2024,
+  arXiv:2412.06329) `Patchify` -> `blocks` x `TransformerAutoregressive` with
+  alternating `reverse` -> `Shift` -> `GlobalScale` -> radial base. Token data
+  `(N, D)` skip `Patchify`; no channel mixing (dim 1 indexes tokens). The
+  log-determinant is the single constant of `GlobalScale`. Example in
+  `examples/transformer_flow.py` (noise augmentation via `NoiseAugmentation`).
 - **Certified Lipschitz conditioner** (`LipschitzMLP` and `SandwichLayer` in
   `cjd_flows.conditioners`, Wang and Manchester, ICML 2023,
   arXiv:2301.11526): sandwich layers
@@ -219,6 +264,13 @@ uses [semantic versioning](https://semver.org/).
   Python on the context size: a graph traced with batch size 1 (the default
   example of `to_onnx`) now also accepts a larger batch with a `(B, c)`
   context instead of failing in a fixed `reshape(1, c)`.
+- `to_onnx` no longer prints the legacy exporter's graph dump (about 80 kB on
+  stdout for QK-RMSNorm models): with the automatic choice, models containing
+  `nn.RMSNorm` (at any opset) go straight to the dynamo exporter, whose
+  progress lines and torchvision registry warnings are silenced; other models
+  keep legacy-then-dynamo. Nothing is captured or redirected. If both
+  exporters fail, the `RuntimeError` names both errors, truncated, and chains
+  the full one (#92).
 
 ### Security
 

@@ -110,6 +110,144 @@ def test_onnx_dynamo_path(tmp_path):
     assert verify_onnx(flow, path, torch.randn(3, 4)) < 1e-4
 
 
+def _small_tar_flow():
+    from cjd_flows.bijections import TransformerAutoregressive
+
+    torch.manual_seed(0)
+    tok = (4, 3)
+    return Flow([TransformerAutoregressive(tok, embed_dim=16, depth=1, num_heads=2)], StandardNormal(tok))
+
+
+def _small_jet_flow():
+    from cjd_flows.bijections.coupling import SplitAdditiveCoupling
+    from cjd_flows.conditioners import JetConditioner
+
+    torch.manual_seed(0)
+
+    def cond(i, o):
+        return JetConditioner(i, embed_dim=16, depth=1, num_heads=2, token_size=2, out_dim=o[0])
+
+    layer = SplitAdditiveCoupling((6,), cond, split="channel")
+    with torch.no_grad():
+        for p in layer.parameters():
+            p.add_(torch.randn_like(p) * 0.2)
+    return Flow([layer], StandardNormal((6,)))
+
+
+@pytest.mark.parametrize("make", ["tar", "jet"])
+def test_onnx_silent_fallback(tmp_path, capfd, make):
+    # QK-RMSNorm models go straight to dynamo: no failed legacy attempt, nothing printed
+    pytest.importorskip("onnxscript")
+    pytest.importorskip("onnxruntime")
+    flow = _small_tar_flow() if make == "tar" else _small_jet_flow()
+    capfd.readouterr()
+    path = to_onnx(flow, tmp_path / "silent.onnx", batch_size=2)
+    out = capfd.readouterr()
+    assert out.out == "" and out.err == ""
+    x = torch.randn(3, *flow.event_shape)
+    assert verify_onnx(flow, path, x) < 1e-4
+
+
+def _spy_export(monkeypatch, fail=False):
+    calls = []
+
+    def fake(*a, dynamo=None, **k):
+        calls.append(dynamo)
+        if fail:
+            raise ValueError(f"fail-{dynamo}\n" + "graph line\n" * 5000)
+
+    monkeypatch.setattr(torch.onnx, "export", fake)
+    return calls
+
+
+def test_onnx_rmsnorm_model_skips_legacy(tmp_path, monkeypatch):
+    calls = _spy_export(monkeypatch)
+    to_onnx(_small_tar_flow(), tmp_path / "x.onnx")
+    assert calls == [True]
+    calls.clear()
+    to_onnx(_small_jet_flow(), tmp_path / "x.onnx")
+    assert calls == [True]
+
+
+@pytest.mark.parametrize("opset", [17, 20, 23, 24])
+def test_onnx_rmsnorm_model_skips_legacy_at_every_opset(tmp_path, monkeypatch, opset):
+    # the legacy exporter has no symbolic for aten::rms_norm at any opset
+    calls = _spy_export(monkeypatch)
+    to_onnx(_small_tar_flow(), tmp_path / "x.onnx", opset=opset)
+    assert calls == [True]
+
+
+def test_registry_filter_drops_only_missing_package_records():
+    import logging
+
+    from cjd_flows.export import _REGISTRY_FILTER
+
+    def rec(msg):
+        return logging.LogRecord("x", logging.WARNING, "f", 1, msg, None, None)
+
+    assert not _REGISTRY_FILTER.filter(rec("torchvision is not installed. Skipping torchvision::nms"))
+    assert _REGISTRY_FILTER.filter(rec("some other warning"))
+
+
+def test_onnx_export_silent_in_subprocess(tmp_path):
+    # pytest captures logging and warnings itself, so capfd cannot see them:
+    # check the real stdout/stderr of a plain interpreter
+    import subprocess
+    import sys
+
+    pytest.importorskip("onnxscript")
+    script = (
+        "import sys, torch\n"
+        "from cjd_flows.bijections import TransformerAutoregressive\n"
+        "from cjd_flows.core import Flow, StandardNormal\n"
+        "from cjd_flows.export import to_onnx\n"
+        "torch.manual_seed(0)\n"
+        "tok = (4, 3)\n"
+        "flow = Flow([TransformerAutoregressive(tok, embed_dim=16, depth=1, num_heads=2)], StandardNormal(tok))\n"
+        "to_onnx(flow, sys.argv[1], batch_size=2, opset=None if sys.argv[2] == 'None' else int(sys.argv[2]))\n"
+    )
+    # (an explicit opset < 18 makes the dynamo exporter itself warn about version conversion)
+    for opset in (None, 23):
+        r = subprocess.run(
+            [sys.executable, "-c", script, str(tmp_path / f"s{opset}.onnx"), str(opset)],
+            capture_output=True, text=True, timeout=600,
+        )
+        assert r.returncode == 0, r.stderr[-2000:]
+        assert r.stdout == "" and r.stderr == ""
+
+
+def test_onnx_model_without_rmsnorm_uses_legacy(tmp_path, monkeypatch):
+    calls = _spy_export(monkeypatch)
+    to_onnx(make_flow(), tmp_path / "x.onnx")
+    assert calls == [False]
+
+
+def test_onnx_both_exporters_fail(tmp_path, monkeypatch):
+    calls = _spy_export(monkeypatch, fail=True)
+    with pytest.raises(RuntimeError) as ei:
+        to_onnx(make_flow(), tmp_path / "x.onnx")
+    msg = str(ei.value)
+    assert calls == [False, True]
+    assert "fail-False" in msg and "fail-True" in msg and "legacy" in msg and "dynamo" in msg
+    assert len(msg) < 1500 and msg.count("graph line") <= 6 and "truncated" in msg
+    assert isinstance(ei.value.__cause__, ValueError)
+    assert isinstance(ei.value.__cause__.__context__, ValueError)  # full legacy error kept
+    assert "graph line" in str(ei.value.__cause__.__context__).splitlines()[-1]
+
+
+@pytest.mark.parametrize("dynamo", [True, False])
+def test_onnx_explicit_exporter_goes_straight(tmp_path, monkeypatch, dynamo):
+    calls = _spy_export(monkeypatch, fail=True)
+    with pytest.raises(ValueError, match=f"fail-{dynamo}"):
+        to_onnx(make_flow(), tmp_path / "x.onnx", dynamo=dynamo)
+    assert calls == [dynamo]
+    # also for models the automatic choice would route elsewhere
+    calls.clear()
+    with pytest.raises(ValueError):
+        to_onnx(_small_tar_flow(), tmp_path / "x.onnx", dynamo=dynamo)
+    assert calls == [dynamo]
+
+
 @pytest.mark.parametrize("mode", ["log_prob", "forward", "inverse", "sample"])
 def test_onnx_transformer_autoregressive(tmp_path, mode):
     # QK-RMSNorm needs the dynamo exporter (to_onnx falls back to it)

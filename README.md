@@ -80,9 +80,22 @@ flow = VeriFlow((1, 10, 10))           # ReLU conditioners, adjoint LU blocks, m
 assert flow.is_piecewise_affine()
 ```
 
+A TarFlow-like transformer flow (patchify, causal-transformer autoregressive
+layers with alternating direction, volume-preserving per-token scales, radial
+base) is available as `TransformerFlow`; train it with Gaussian noise as TarFlow
+does (see `examples/transformer_flow.py`):
+
+```python
+from cjd_flows import TransformerFlow, fit
+from cjd_flows.train import NoiseAugmentation
+
+flow = TransformerFlow((3, 32, 32), patch_size=4, blocks=4, embed_dim=128, depth=2)
+fit(flow, images, noise=NoiseAugmentation("gaussian", sigma=0.05))
+```
+
 ### Saving and loading
 
-Flows built with `USFlow` / `VeriFlow` remember their builder arguments, so a
+Flows built with `USFlow` / `VeriFlow` / `TransformerFlow` remember their builder arguments, so a
 saved file is enough to rebuild them:
 
 ```python
