@@ -20,22 +20,25 @@ uses [semantic versioning](https://semver.org/).
   initialization (identity couplings) and bounded by 1, and
   `lipschitz_upper_bound` returns `gamma * |gain|`. Additive couplings with
   this conditioner are `(1 + gamma)`-bi-Lipschitz with log-determinant 0.
-  `to_sequential()` materializes the equivalent `nn.Linear` / activation
-  stack (piecewise affine with ReLU) for verification; `freeze()` /
+  `to_sequential()` materializes an equivalent solve-free stack (piecewise
+  affine with ReLU) for verification; `freeze()` /
   `freeze_conditioners` give solve-free copies, which `to_onnx` (with
   `freeze_linear=True`, the default) uses so flows with this conditioner
   can be exported. The Cayley transform is evaluated in float64 (float32
   loses the identity in `I + Y^T Y` for large `Y`; on `mps`, which has no
-  float64, on the CPU). The merged weights are computed in float64 log
-  space; if a merged coefficient overflows in the parameter dtype, or a row
-  loses more than rounding precision to underflow (judged by contribution:
-  each coefficient is weighted with the input scale `exp(-d_{k-1,j})` of its
-  column, so a coefficient that underflows because its input is scaled up
-  is rejected, as is a row lying entirely below the smallest normal number),
-  `to_sequential()` / `freeze()` raise `ValueError` instead of returning a
-  network that computes a different function. Small coefficients next to
-  comparable large contributions (common in float16) are kept as
-  subnormals. The float64 buffers `gamma_` / `bound_` stay float64 under
+  float64, on the CPU). The snapshot uses exactly the per-layer weights of
+  the forward pass (`Linear(sqrt(2) Psi_k^{-1} B_k, b_k) -> act ->
+  Linear(sqrt(2) A_k^T Psi_k)`, computed in float64 and cast once), after
+  the input scaling `sqrt(gamma)` (`ElementwiseAffine`, a buffer in the
+  state_dict; ONNX `Mul`). It does not merge across layers as Eq. 8 of the
+  paper does, which overflowed, underflowed or silently dropped terms in
+  float32 for extreme `d`, and does not keep `exp(+-d_k)` as separate
+  scalings, which overflow where a small Cayley entry keeps the live
+  weights finite. It evaluates the same products as the live network and
+  so is finite wherever that is; a weight that is not finite in the
+  parameter dtype raises `ValueError`. The float64 buffers `gamma_` / `bound_` (zero-dimensional;
+  a loaded value of another shape, non-finite or out of range raises
+  `ValueError` and changes nothing) stay float64 under
   `.half()` / `.float()` and are never passed to the conversion function, so
   modules (and flows containing them) can be moved to `mps`, where the
   buffers stay on the CPU. Activation modules are copied (into the layers and into

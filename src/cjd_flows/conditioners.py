@@ -41,6 +41,7 @@ __all__ = [
     "MLP",
     "LipschitzMLP",
     "FrozenLipschitzMLP",
+    "ElementwiseAffine",
     "SandwichLayer",
     "freeze_conditioners",
     "ConvNet",
@@ -347,6 +348,18 @@ def _check_gamma(gamma) -> float:
     return gamma
 
 
+def _check_scalar_tensor(value, name: str) -> None:
+    """Raises ``ValueError`` unless ``value`` is a zero-dimensional tensor (shape of a scalar buffer).
+
+    A one-element tensor of another shape (``[[5.]]``) would pass a ``numel``
+    check but is then rejected by ``load_state_dict`` when it is copied into
+    the buffer; the check must agree with that copy.
+    """
+    if not isinstance(value, Tensor) or value.dim() != 0:
+        shape = tuple(value.shape) if isinstance(value, Tensor) else type(value).__name__
+        raise ValueError(f"{name} must be a scalar (zero-dimensional) tensor, got {shape}")
+
+
 def _sandwich_activation(activation: Union[str, nn.Module]) -> Tuple[nn.Module, bool]:
     """Returns ``(module, piecewise_affine)`` for an activation slope-restricted in ``[0, 1]``.
 
@@ -534,6 +547,37 @@ class SandwichLayer(nn.Module):
         return F.linear(self.act(F.linear(h, W_in, b)), W_out)
 
 
+class ElementwiseAffine(nn.Module):
+    """Fixed elementwise map ``x -> scale * x + shift`` over the last dimension.
+
+    Holds the input scaling ``sqrt(gamma)`` of the
+    :meth:`LipschitzMLP.to_sequential` snapshot, applied separately as in the
+    live forward pass. ``scale`` and ``shift`` are buffers:
+    they are saved in the state_dict and follow ``.to()``, but are not
+    trainable. ONNX: ``Mul`` (and ``Add``).
+
+    Args:
+        scale: ``(n,)`` scale vector.
+        shift: ``(n,)`` shift vector, or ``None`` for no shift.
+    """
+
+    def __init__(self, scale: Tensor, shift: Optional[Tensor] = None):
+        super().__init__()
+        if scale.dim() != 1:
+            raise ValueError(f"scale must be a vector, got shape {tuple(scale.shape)}")
+        if shift is not None and shift.shape != scale.shape:
+            raise ValueError(f"shift must have the shape of scale {tuple(scale.shape)}, got {tuple(shift.shape)}")
+        self.register_buffer("scale", scale.detach().clone())
+        self.register_buffer("shift", None if shift is None else shift.detach().clone())
+
+    def forward(self, x: Tensor) -> Tensor:
+        y = x * self.scale
+        return y if self.shift is None else y + self.shift
+
+    def extra_repr(self) -> str:
+        return f"features={self.scale.numel()}, shift={self.shift is not None}"
+
+
 class _TanhGain(nn.Module):
     """Scalar gain ``tanh(theta)``, zero at initialization and always in ``(-1, 1)``."""
 
@@ -579,13 +623,18 @@ class LipschitzMLP(nn.Module):
     produces the shift.
 
     With ReLU / LeakyReLU the network is piecewise affine; :meth:`to_sequential`
-    materializes the equivalent ``nn.Linear`` / activation stack (Eq. 8) for
+    materializes an equivalent solve-free stack of ``nn.Linear`` (the
+    per-layer weights of the forward pass, not merged across layers as in
+    Eq. 8), the input scaling (:class:`ElementwiseAffine`) and activations for
     verification tools. The forward pass itself solves linear systems (Cayley
     transform) and is not ONNX-exportable; :func:`cjd_flows.export.to_onnx`
     therefore replaces it by :meth:`freeze` (see :func:`freeze_conditioners`).
 
-    ``gamma`` is stored in the state_dict (buffer ``gamma_``, float64), so
-    loading a checkpoint restores the function and the certified bound.
+    ``gamma`` is stored in the state_dict (buffer ``gamma_``, float64, zero-
+    dimensional), so loading a checkpoint restores the function and the
+    certified bound. A loaded ``gamma_`` that is not a zero-dimensional
+    tensor, not finite or out of range raises ``ValueError`` and leaves
+    ``gamma`` and ``gamma_`` unchanged.
 
     Reference:
         R. Wang and I. R. Manchester. Direct Parameterization of
@@ -632,7 +681,8 @@ class LipschitzMLP(nn.Module):
         # bound); the float64 buffer is the stored value, ``_gamma`` its Python mirror.
         self.register_buffer("gamma_", torch.tensor(gamma, dtype=torch.float64))
         self._gamma = gamma
-        self.register_load_state_dict_pre_hook(LipschitzMLP._load_gamma)
+        self.register_load_state_dict_pre_hook(LipschitzMLP._check_loaded_gamma)
+        self.register_load_state_dict_post_hook(LipschitzMLP._sync_gamma)
 
         widths = (self.in_features + self.context_dim,) + hidden
         # Validated once here; every SandwichLayer stores its own copy.
@@ -651,14 +701,25 @@ class LipschitzMLP(nn.Module):
         return self._gamma
 
     @staticmethod
-    def _load_gamma(module, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
-        """Adopts (and validates) the ``gamma`` of a loaded state_dict before it is copied."""
+    def _check_loaded_gamma(
+        module, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        """Validates the ``gamma_`` of a state_dict before anything of this module is copied.
+
+        Only a zero-dimensional tensor (the shape of the buffer), finite and in
+        ``_GAMMA_RANGE``, is accepted; otherwise ``ValueError`` is raised and
+        neither ``gamma_`` nor the mirror ``gamma`` changes.
+        """
         value = state_dict.get(prefix + "gamma_")
         if value is None:
             return  # reported as a missing key by strict loading
-        if not isinstance(value, Tensor) or value.numel() != 1:
-            raise ValueError(f"{prefix}gamma_ must be a scalar tensor")
-        module._gamma = _check_gamma(float(value))
+        _check_scalar_tensor(value, prefix + "gamma_")
+        _check_gamma(float(value))
+
+    @staticmethod
+    def _sync_gamma(module, incompatible_keys):
+        """Refreshes the Python mirror ``gamma`` from the buffer after every load (also a failed one)."""
+        module._gamma = float(module.gamma_)
 
     def _apply(self, fn, recurse=True):
         # gamma_ follows the device but stays float64 under .float() / .half(), and on
@@ -673,15 +734,17 @@ class LipschitzMLP(nn.Module):
 
         Every forward of this module evaluates Cayley transforms with
         ``torch.linalg.solve``, which ONNX cannot express. The returned
-        :class:`FrozenLipschitzMLP` wraps :meth:`to_sequential` (plain
-        ``nn.Linear`` / activation layers), handles context and shapes like
-        this module and computes the same function. It is a detached snapshot:
-        later changes of the parameters are not reflected, and its own
-        parameters do not require gradients.
+        :class:`FrozenLipschitzMLP` wraps :meth:`to_sequential` (``nn.Linear``,
+        the fixed input scaling :class:`ElementwiseAffine` and activations),
+        handles context and shapes like this module and computes the same
+        function (it uses the per-layer weights of the live forward pass, so
+        also for extreme ``d`` in float32). It is a detached snapshot: later
+        changes of the parameters are not reflected, its parameters do not
+        require gradients and its input scale is a buffer.
 
         Raises:
-            ValueError: if the merged weights are not finite (see
-                :meth:`to_sequential`).
+            ValueError: if a weight or bias is not finite in the dtype of the
+                parameters (see :meth:`to_sequential`).
         """
         return FrozenLipschitzMLP(self)
 
@@ -722,168 +785,97 @@ class LipschitzMLP(nn.Module):
 
     @torch.no_grad()
     def to_sequential(self) -> nn.Sequential:
-        """Materializes the network as ``Linear -> act -> ... -> Linear`` (Eq. 8).
+        """Materializes the network as a solve-free stack of linear, scaling and activation layers.
 
-        The merged weights are ``W_0 = sqrt(2 gamma) Psi_0^{-1} B_0``,
-        ``W_k = 2 Psi_k^{-1} B_k A_{k-1}^T Psi_{k-1}`` and
-        ``W_L = g sqrt(2 gamma) B_L A_{L-1}^T Psi_{L-1}``. The result is a
-        detached snapshot on the device and with the dtype of the parameters.
-        It acts on the flattened joint input ``[x.reshape(B, -1), context]``
-        (``(B, in_features + context_dim)``) and returns the flattened output
-        ``(B, out_features)``; it is piecewise affine with ReLU / LeakyReLU and
-        can be passed to linear-layer merging, MILP/SMT encoders or ONNX.
-        Its parameters have ``requires_grad=False``: the snapshot is not meant
-        to be trained (training it would void the certificate of
-        :meth:`freeze`).
+        Eq. 8 of the paper merges the weights across layers,
+        ``W_k = 2 Psi_k^{-1} B_k A_{k-1}^T Psi_{k-1}``. In float32 the
+        cross-layer coefficients ``exp(d_{k-1,j} - d_{k,i})`` overflow or
+        underflow for legal parameters while the live network is finite.
+        Keeping the scales ``exp(+-d_k)`` as separate elementwise layers does
+        not help either: ``exp(d_k) * act`` (or ``B_k h``) alone can overflow
+        where the live weights, which multiply the scale with a small Cayley
+        entry first, keep every term finite. The snapshot therefore uses
+        exactly the per-layer weights of the live forward pass
+        (:meth:`SandwichLayer.weights`), with nothing merged across layers:
 
-        Every merged weight has the form ``P * exp(E)`` (a matrix ``P`` and
-        the exponents ``E``, e.g. ``E_ij = d_{k-1,j} - d_{k,i}``). It is
-        computed in float64 and in log space, ``sign(P) exp(log|P| + E)``, so
-        no intermediate overflows or underflows, and then cast to the dtype of
-        the parameters. A coefficient above the largest finite value of that
-        dtype is rejected (it would become ``inf``). Coefficients below the
-        smallest normal number become subnormals or zero; this is accepted as
-        long as the error it causes in a row, weighted with the input scale
-        ``exp(-d_{k-1,j})`` of its column, stays below half an ulp of the
-        row's largest contribution (ordinary rounding), and rejected
-        otherwise, e.g. when a whole row lies below that number and would
-        vanish, or when a coefficient underflows because its input is scaled
-        up by a small ``d_{k-1,j}`` (see :meth:`_merge`). Exact zeros (e.g.
-        the zero-initialized gain) are kept. For mps modules the float64 merge
-        runs on the CPU.
+        * ``ElementwiseAffine(sqrt(gamma))`` (the input scaling of Eq. 9),
+        * per sandwich layer ``k``:
+          ``Linear(W_in = sqrt(2) Psi_k^{-1} B_k, b_k) -> act -> Linear(W_out = sqrt(2) A_k^T Psi_k)``,
+        * ``Linear(g sqrt(gamma) B_L, b_L)``.
+
+        It evaluates the same products and sums as the live forward pass, so
+        it is finite and accurate wherever the live network is (up to the
+        rounding of the weights, which are computed in float64 here and cast
+        once to the dtype of the parameters, so they are at least as accurate
+        as the live ones; for mps modules this runs on the CPU).
+
+        The result is a detached snapshot on the device and with the dtype of
+        the parameters. It acts on the flattened joint input
+        ``[x.reshape(B, -1), context]`` (``(B, in_features + context_dim)``)
+        and returns the flattened output ``(B, out_features)``. With ReLU /
+        LeakyReLU it is piecewise affine; ONNX expresses it with ``MatMul``,
+        ``Mul``, ``Add`` and the activation only. A tool that needs plain
+        ``Linear`` layers can fold the :class:`ElementwiseAffine` into the
+        first ``Linear``, and consecutive ``Linear`` layers into each other,
+        in the precision it works in. The ``Linear`` parameters have
+        ``requires_grad=False`` and the input scale is a buffer: the snapshot
+        is not meant to be trained (training it would void the certificate
+        of :meth:`freeze`).
 
         Returns:
-            An ``nn.Sequential`` of ``nn.Linear`` and activation modules
-            (activations are copies, independent of this module).
+            An ``nn.Sequential`` of one :class:`ElementwiseAffine`,
+            ``nn.Linear`` and activation modules (activations are copies,
+            independent of this module).
 
         Raises:
-            ValueError: if a merged weight overflows ("not finite") in the
-                dtype of the parameters (e.g. ``|d_{k-1} - d_k|`` above about
-                88 in float32), although the unmerged network may still
-                evaluate finitely; if a row of a merged weight loses more than
-                rounding precision to underflow ("underflow", e.g. a float16
-                output gain below about ``1e-3``); or if a bias is not finite.
+            ValueError: if a weight or bias is not finite in the dtype of the
+                parameters (e.g. ``W_out`` for ``d_k`` above about 88 in
+                float32 or 11 in float16, unless the Cayley entries are small;
+                the live weights are not finite there either).
         """
         s2 = math.sqrt(2.0)
         dtype, device = self.out_bias.dtype, self.out_bias.device
+        wd = _float64_device(device)  # float64 work on the CPU for mps modules
         mods = []
-        prev = None  # (A, d) of the previous sandwich layer, float64
-        i = 0
-
-        def linear(P: Tensor, E: Tensor, bias: Tensor, col: Optional[Tensor] = None) -> nn.Linear:
-            W = self._merge(P, E, dtype, i, col)
-            if not torch.isfinite(bias).all():
-                raise ValueError(f"bias of linear layer {i} is not finite")
-            lin = nn.Linear(W.shape[1], W.shape[0], dtype=dtype, device=device)
-            lin.weight.copy_(W)
-            lin.bias.copy_(bias)
-            return lin
-
-        wd = _float64_device(device)  # float64 merge on the CPU for mps modules
+        index = 0
 
         def f64(t: Tensor) -> Tensor:
             return t.detach().to(wd).double()
 
+        def cast(t: Tensor, what: str) -> Tensor:
+            out = t.to(dtype).to(device)
+            if not torch.isfinite(out).all():
+                raise ValueError(
+                    f"{what} of layer {index} (output layer: {len(self.layers)}) is not finite in {dtype}; "
+                    "convert the module to float64 before to_sequential() / freeze() / export"
+                )
+            return out
+
+        def linear(W: Tensor, bias: Optional[Tensor]) -> nn.Linear:
+            lin = nn.Linear(W.shape[1], W.shape[0], bias=bias is not None, dtype=dtype, device=device)
+            lin.weight.copy_(cast(W, "weight"))
+            if bias is not None:
+                lin.bias.copy_(cast(bias, "bias"))
+            return lin
+
+        # h_0 = sqrt(gamma) [x, context], a separate scaling as in forward()
+        n_in = self.in_features + self.context_dim
+        root_gamma = torch.full((n_in,), math.sqrt(self.gamma), dtype=torch.float64, device=wd)
+        mods.append(ElementwiseAffine(cast(root_gamma, "input scale sqrt(gamma)")))
         for layer in self.layers:
+            # the per-layer weights of SandwichLayer.weights(), in float64
             A, B = _cayley(f64(layer.X), f64(layer.Y))
             d = f64(layer.d)
-            if prev is None:  # W_0 = sqrt(2 gamma) Psi_0^{-1} B_0
-                P = (s2 * math.sqrt(self.gamma)) * B
-                E = (-d)[:, None].expand_as(P)
-            else:  # W_k = 2 Psi_k^{-1} B_k A_{k-1}^T Psi_{k-1}
-                A_prev, d_prev = prev
-                P = 2.0 * (B @ A_prev.T)
-                E = d_prev[None, :] - d[:, None]
-            # column exponents d_{k-1}: the inputs of W_k carry exp(-d_{k-1}) (see _merge)
-            mods += [linear(P, E, layer.b, None if prev is None else prev[1]), copy.deepcopy(layer.act)]
-            prev = (A, d)
-            i += 1
-        # W_L = g sqrt(2 gamma) B_L A_{L-1}^T Psi_{L-1}
-        A_prev, d_prev = prev
+            W_in = s2 * torch.exp(-d)[:, None] * B
+            W_out = s2 * A.T * torch.exp(d)[None, :]
+            mods += [linear(W_in, layer.b.detach()), copy.deepcopy(layer.act), linear(W_out, None)]
+            index += 1
         _, B_L = _cayley(f64(self.out_X), f64(self.out_Y))
         g = f64(self.out_gain.value())
-        P = (s2 * math.sqrt(self.gamma)) * g * (B_L @ A_prev.T)
-        E = d_prev[None, :].expand_as(P)
-        mods.append(linear(P, E, self.out_bias, d_prev))
+        mods.append(linear((g * math.sqrt(self.gamma)) * B_L, self.out_bias.detach()))
         seq = nn.Sequential(*mods)
         seq.requires_grad_(False)
         return seq
-
-    @staticmethod
-    def _merge(
-        P: Tensor, E: Tensor, dtype: torch.dtype, index: int, col: Optional[Tensor] = None
-    ) -> Tensor:
-        """``P * exp(E)`` in log space (float64), cast to ``dtype``; rejects overflow and lossy underflow.
-
-        Overflow: any coefficient above ``finfo(dtype).max`` is rejected.
-
-        Underflow is judged per row ``i`` (one output unit) by the
-        contribution of each coefficient, not by its size alone. ``col`` holds
-        the column exponents ``c_j`` (``d_{k-1,j}`` for the merged weights
-        ``W_k`` and ``W_L``; zero, the default, for ``W_0``, whose input is
-        the data): the input of column ``j`` carries the factor ``exp(-c_j)``
-        (the ``Psi_{k-1}^{-1}`` of the previous layer's pre-activation), so a
-        coefficient that underflows because ``c_j`` is small multiplies a
-        correspondingly large input. Coefficient and error are therefore
-        rescaled by ``exp(-c_j)`` before they are compared: a coefficient
-        ``w_ij`` below the smallest normal number ``tiny`` becomes a subnormal
-        or zero with an absolute error of at most ``min(|w_ij|, tiny * eps / 2)``;
-        the row is rejected if the sum of these errors times ``exp(-c_j)``
-        exceeds ``eps / 2 * max_j |w_ij| exp(-c_j)``, i.e. half an ulp of
-        the row's largest contribution, which ordinary rounding already costs.
-        The input scales are taken as ``exp(-c_j)`` times a common factor;
-        a bias of the previous layer can only enlarge the inputs of columns
-        with large ``c_j``, whose coefficients are large, so it can make the
-        test stricter but not more lenient. Thus small coefficients next to
-        comparable large contributions (typical in float16, where ``tiny`` is
-        6.1e-5) are accepted, while a row whose contributions all lie below
-        ``tiny`` (it would vanish or keep no precision), or a coefficient that
-        underflows because its input is scaled up, is rejected. Rows with
-        ``P_i = 0`` (e.g. a zero gain) stay exactly zero.
-
-        Raises:
-            ValueError: if a coefficient is not finite in float64, a nonzero
-                coefficient lies above ``finfo(dtype).max`` ("not finite"), or
-                a row loses more than rounding precision to underflow
-                ("underflows").
-        """
-        if not (torch.isfinite(P).all() and torch.isfinite(E).all()):
-            raise ValueError(f"merged weights of linear layer {index} are not finite")
-        nz = P != 0
-        log_mag = torch.where(nz, torch.log(P.abs().where(nz, torch.ones_like(P))) + E, torch.zeros_like(P))
-        fi = torch.finfo(dtype)
-        if bool((nz & (log_mag > math.log(fi.max))).any()):
-            raise ValueError(
-                f"merged weights of linear layer {index} are not finite in {dtype} "
-                "(the scales exp(d) of consecutive sandwich layers differ too much); "
-                "convert the module to float64 before to_sequential() / freeze() / export"
-            )
-        log_tiny = math.log(fi.tiny)
-        small = nz & (log_mag < log_tiny)
-        if bool(small.any()):
-            # Contributions (coefficient times input scale exp(-c_j)) relative to the
-            # row's largest contribution, in log space, so nothing underflows in
-            # float64 either, also for dtype=float64.
-            shift = torch.zeros_like(log_mag) if col is None else col.to(log_mag)[None, :].expand_as(log_mag)
-            if not torch.isfinite(shift).all():
-                raise ValueError(f"merged weights of linear layer {index} are not finite")
-            neg_inf = torch.full_like(log_mag, -math.inf)
-            row_max = torch.where(nz, log_mag - shift, neg_inf).amax(dim=1, keepdim=True)  # -inf for zero rows
-            log_err = torch.minimum(log_mag, torch.full_like(log_mag, log_tiny + math.log(fi.eps / 2)))
-            rel_err = torch.where(small, torch.exp(log_err - shift - row_max), torch.zeros_like(log_mag)).sum(dim=1)
-            bad = rel_err > fi.eps / 2
-            if bool(bad.any()):
-                row = int(bad.nonzero()[0, 0])
-                raise ValueError(
-                    f"merged weights of linear layer {index} underflow in {dtype}: row {row} would lose "
-                    f"more than rounding precision of its largest contribution to coefficients below "
-                    f"the smallest normal number {fi.tiny:.3g} (a tiny output "
-                    "gain, or scales exp(d) of consecutive sandwich layers that differ too much); "
-                    "convert the module to a wider dtype (float32 / float64) before "
-                    "to_sequential() / freeze() / export"
-                )
-        W = torch.where(nz, torch.sign(P) * torch.exp(log_mag), torch.zeros_like(P))
-        return W.to(dtype)
 
 
 class FrozenLipschitzMLP(nn.Module):
@@ -891,12 +883,14 @@ class FrozenLipschitzMLP(nn.Module):
 
     Holds the :meth:`LipschitzMLP.to_sequential` stack and applies it to the
     flattened joint input ``[x, context]``, with the same context handling and
-    output shape as the original. Only standard ops (``Linear``, activation,
-    ``cat``, ``reshape``), so it can be exported to ONNX. The certified bound
-    of the original is kept for :func:`lipschitz_upper_bound`; it is stored
-    in the state_dict (buffer ``bound_``, float64) together with the weights,
-    which have ``requires_grad=False`` (training the snapshot would void the
-    bound).
+    output shape as the original. Only standard ops (``Linear``, elementwise
+    ``Mul`` / ``Add``, activation, ``cat``, ``reshape``), so it can be
+    exported to ONNX. The certified bound of the original is kept for
+    :func:`lipschitz_upper_bound`; it is stored in the state_dict (buffer
+    ``bound_``, float64, zero-dimensional; anything else raises
+    ``ValueError`` on load) together with the weights, which have
+    ``requires_grad=False``, and the input scale (a buffer); training the snapshot
+    would void the bound.
     """
 
     def __init__(self, net: LipschitzMLP):
@@ -919,7 +913,7 @@ class FrozenLipschitzMLP(nn.Module):
     def _check_loaded_bound(
         module, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
     ):
-        """Rejects a loaded ``bound_`` that is not finite or outside ``[0, gamma_max]``.
+        """Rejects a loaded ``bound_`` that is not a 0-dim tensor, not finite or outside ``[0, gamma_max]``.
 
         A certified bound is ``gamma * |gain|`` with ``|gain| <= 1``. Only the range
         is checked: whether the loaded weights satisfy the loaded bound cannot be
@@ -928,8 +922,7 @@ class FrozenLipschitzMLP(nn.Module):
         value = state_dict.get(prefix + "bound_")
         if value is None:
             return  # reported as a missing key by strict loading
-        if not isinstance(value, Tensor) or value.numel() != 1:
-            raise ValueError(f"{prefix}bound_ must be a scalar tensor")
+        _check_scalar_tensor(value, prefix + "bound_")
         bound = float(value)
         hi = _GAMMA_RANGE[1]
         if not (math.isfinite(bound) and 0.0 <= bound <= hi):
@@ -937,7 +930,7 @@ class FrozenLipschitzMLP(nn.Module):
 
     def _apply(self, fn, recurse=True):
         # bound_ follows the device but stays float64 (see LipschitzMLP._apply).
-        _apply_keeping_float64(self, "bound_", fn, recurse, lambda: self.net[0].weight.device)
+        _apply_keeping_float64(self, "bound_", fn, recurse, lambda: self.net[-1].weight.device)
         return self
 
     def forward(self, x: Tensor, context: Optional[Tensor] = None) -> Tensor:

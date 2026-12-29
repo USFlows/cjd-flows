@@ -11,8 +11,15 @@ arXiv:2301.11526). Its Lipschitz constant is at most the user-chosen
 ``gamma`` for every parameter value, so an additive coupling built on it is
 ``(1 + gamma)``-bi-Lipschitz and keeps log-determinant 0.
 :func:`~cjd_flows.conditioners.lipschitz_upper_bound` returns the certified
-bound, and :meth:`~cjd_flows.conditioners.LipschitzMLP.to_sequential` builds the
-equivalent ``nn.Linear`` / ReLU stack for verification. ``gamma`` lies in
+bound, and :meth:`~cjd_flows.conditioners.LipschitzMLP.to_sequential` builds an
+equivalent solve-free stack for verification: the input scaling
+``sqrt(gamma)`` (:class:`~cjd_flows.conditioners.ElementwiseAffine`), then per
+sandwich layer ``nn.Linear(sqrt(2) Psi_k^{-1} B_k, b_k) -> ReLU ->
+nn.Linear(sqrt(2) A_k^T Psi_k)``, then the output ``nn.Linear``. These are the
+weights of the forward pass itself; merging them across layers as in Eq. 8
+of the paper, or keeping ``exp(±d_k)`` as separate scalings, overflows or
+loses terms in float32 for extreme ``d`` where the forward pass is finite.
+``gamma`` lies in
 ``[1e-6, 100]`` (float32 round trips of the coupling stay accurate) and is
 saved in the state_dict. The forward pass solves linear systems (Cayley
 transform), which ONNX cannot express; :func:`~cjd_flows.export.to_onnx`
