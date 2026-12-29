@@ -348,16 +348,21 @@ def _check_gamma(gamma) -> float:
 
 
 def _sandwich_activation(activation: Union[str, nn.Module]) -> Tuple[nn.Module, bool]:
-    """Returns ``(module, piecewise_affine)`` for an activation slope-restricted in ``[0, 1]``."""
+    """Returns ``(module, piecewise_affine)`` for an activation slope-restricted in ``[0, 1]``.
+
+    A module passed in is validated and then **copied**: later changes of the
+    caller's object (e.g. ``negative_slope``) cannot change the layer or void
+    the slope condition checked here.
+    """
     if isinstance(activation, nn.Module):
         if isinstance(activation, nn.ReLU):
-            return activation, True
+            return copy.deepcopy(activation), True
         if isinstance(activation, nn.LeakyReLU) and 0.0 <= activation.negative_slope <= 1.0:
-            return activation, True
+            return copy.deepcopy(activation), True
         if isinstance(activation, nn.Tanh):
-            return activation, False
+            return copy.deepcopy(activation), False
         if isinstance(activation, nn.ELU) and 0.0 <= activation.alpha <= 1.0:
-            return activation, False
+            return copy.deepcopy(activation), False
         raise ValueError(
             f"{type(activation).__name__} is not known to be slope-restricted in [0, 1] "
             "(Assumption 2.1 of Wang & Manchester, 2023); use ReLU, LeakyReLU(0 <= slope <= 1), Tanh or ELU(alpha <= 1)"
@@ -372,29 +377,82 @@ def _sandwich_activation(activation: Union[str, nn.Module]) -> Tuple[nn.Module, 
     return factory(), pa
 
 
+def _float64_device(device: torch.device) -> torch.device:
+    """Device on which float64 work for tensors on ``device`` is done.
+
+    ``device`` itself, except for backends without float64 support (Apple
+    ``mps``), where the float64 computation runs on the CPU and the result is
+    moved back.
+    """
+    device = torch.device(device)
+    return torch.device("cpu") if device.type == "mps" else device
+
+
+def _apply_keeping_float64(module: nn.Module, name: str, fn, recurse: bool, device_of) -> None:
+    """``nn.Module._apply`` that keeps the float64 buffer ``name`` float64.
+
+    The buffer is hidden from ``fn`` (set to ``None``, which ``_apply`` skips,
+    so the key order of the state_dict is kept): ``fn`` may convert the dtype
+    (``.half()``) or move to a device without float64 (``.to("mps")`` raises
+    for float64 tensors). Afterwards it is moved to
+    ``_float64_device(device_of())``, the device of the converted module (CPU
+    for mps). If ``fn`` fails, the buffer is restored unchanged.
+    """
+    buf = module._buffers[name]
+    module._buffers[name] = None
+    try:
+        nn.Module._apply(module, fn, recurse)
+    finally:
+        module._buffers[name] = buf
+    module._buffers[name] = buf.to(device=_float64_device(device_of()))
+
+
 def _cayley(X: Tensor, Y: Tensor) -> Tuple[Tensor, Tensor]:
     """Cayley transform of Wang & Manchester (2023), Eqs. 6-7.
 
     ``[A^T; B^T] = [(I + Z)^{-1} (I - Z); -2 Y (I + Z)^{-1}]`` with
     ``Z = X - X^T + Y^T Y``. The stacked matrix has orthonormal columns, so
-    ``A A^T + B B^T = I``. ``I + Z`` is always invertible: its symmetric part
-    ``I + Y^T Y`` is positive definite, hence every singular value of ``I + Z``
-    is at least 1 and the solves are well conditioned in any precision.
+    ``A A^T + B B^T = I``. In exact arithmetic ``I + Z`` is always invertible:
+    its symmetric part ``I + Y^T Y`` is positive definite, so every singular
+    value is at least 1. This bounds the smallest singular value only, not the
+    condition number, which grows like ``||Y||^2 + ||X||``: in float32 the
+    identity is lost in ``I + Y^T Y`` as soon as ``||Y||^2`` exceeds about
+    ``2^24`` and ``I + Z`` becomes numerically singular. The transform is
+    therefore always evaluated in float64 and cast back to
+    the dtype of the parameters, which keeps it exact for all parameter
+    values a float32 / bfloat16 / float16 module can hold in practice.
+    Parameters stored in float64 with ``||Y||^2`` near ``2^53`` (about
+    ``1e16``) are still beyond any precision; ``torch.linalg.solve`` raises
+    for an exactly singular matrix on CPU.
+
+    Cost and devices: the two ``(m, m)`` solves run in float64 in every
+    forward and backward pass. On CPU and data-centre GPUs this is cheap
+    next to the batch work; consumer GPUs run float64 at 1/32 to 1/64 of
+    their float32 rate, so wide layers are noticeably slower there. Backends
+    without float64 (Apple ``mps``) solve on the CPU in float64 and move the
+    result back (see :func:`_float64_device`); gradients flow through the
+    transfer.
 
     Args:
         X: ``(m, m)`` free matrix.
         Y: ``(n, m)`` free matrix.
 
     Returns:
-        ``(A, B)`` with ``A`` of shape ``(m, m)`` and ``B`` of shape ``(m, n)``.
+        ``(A, B)`` with ``A`` of shape ``(m, m)`` and ``B`` of shape ``(m, n)``,
+        in the dtype and on the device of ``X`` (differentiable).
     """
+    dtype, device = X.dtype, X.device
+    work, work_device = torch.float64, _float64_device(X.device)
+    # Move first, then convert (and back: convert, then move): an mps tensor must
+    # never be asked to hold float64, not even transiently.
+    X, Y = X.to(work_device).to(work), Y.to(work_device).to(work)
     m = X.shape[0]
-    eye = torch.eye(m, dtype=X.dtype, device=X.device)
+    eye = torch.eye(m, dtype=work, device=work_device)
     Z = X - X.T + Y.T @ Y
     M = eye + Z
     A_t = torch.linalg.solve(M, eye - Z)  # (I + Z)^{-1} (I - Z)
     B = -2.0 * torch.linalg.solve(M.T, Y.T)  # B = (-2 Y (I + Z)^{-1})^T = -2 (I + Z)^{-T} Y^T
-    return A_t.T, B
+    return A_t.T.to(dtype).to(device), B.to(dtype).to(device)
 
 
 def _cayley_init(n_in: int, n_out: int) -> Tuple[Tensor, Tensor]:
@@ -577,7 +635,7 @@ class LipschitzMLP(nn.Module):
         self.register_load_state_dict_pre_hook(LipschitzMLP._load_gamma)
 
         widths = (self.in_features + self.context_dim,) + hidden
-        # Share one activation module (stateless) between all layers.
+        # Validated once here; every SandwichLayer stores its own copy.
         act, pa = _sandwich_activation(activation)
         self.piecewise_affine = bool(pa)
         self.layers = nn.ModuleList(SandwichLayer(widths[i], widths[i + 1], act) for i in range(len(hidden)))
@@ -603,10 +661,11 @@ class LipschitzMLP(nn.Module):
         module._gamma = _check_gamma(float(value))
 
     def _apply(self, fn, recurse=True):
-        # gamma_ follows the device but stays float64 under .float() / .half().
-        gamma = self._buffers["gamma_"]
-        super()._apply(fn, recurse)
-        self._buffers["gamma_"] = gamma.to(device=self.out_bias.device)
+        # gamma_ follows the device but stays float64 under .float() / .half(), and on
+        # the CPU for backends without float64 (e.g. mps; it is only read as a float).
+        # It is hidden from ``fn`` (None buffers are skipped, the key order is kept):
+        # fn = t.to("mps") would fail on the float64 tensor.
+        _apply_keeping_float64(self, "gamma_", fn, recurse, lambda: self.out_bias.device)
         return self
 
     def freeze(self) -> FrozenLipschitzMLP:
@@ -677,53 +736,154 @@ class LipschitzMLP(nn.Module):
         to be trained (training it would void the certificate of
         :meth:`freeze`).
 
-        The factors ``Psi_k^{-1}`` and ``Psi_{k-1}`` of a merged weight are
-        combined as ``exp(d_{k-1} - d_k)``, so no intermediate overflows when
-        the merged weight itself is representable.
+        Every merged weight has the form ``P * exp(E)`` (a matrix ``P`` and
+        the exponents ``E``, e.g. ``E_ij = d_{k-1,j} - d_{k,i}``). It is
+        computed in float64 and in log space, ``sign(P) exp(log|P| + E)``, so
+        no intermediate overflows or underflows, and then cast to the dtype of
+        the parameters. A coefficient above the largest finite value of that
+        dtype is rejected (it would become ``inf``). Coefficients below the
+        smallest normal number become subnormals or zero; this is accepted as
+        long as the error it causes in a row, weighted with the input scale
+        ``exp(-d_{k-1,j})`` of its column, stays below half an ulp of the
+        row's largest contribution (ordinary rounding), and rejected
+        otherwise, e.g. when a whole row lies below that number and would
+        vanish, or when a coefficient underflows because its input is scaled
+        up by a small ``d_{k-1,j}`` (see :meth:`_merge`). Exact zeros (e.g.
+        the zero-initialized gain) are kept. For mps modules the float64 merge
+        runs on the CPU.
 
         Returns:
-            An ``nn.Sequential`` of ``nn.Linear`` and activation modules.
+            An ``nn.Sequential`` of ``nn.Linear`` and activation modules
+            (activations are copies, independent of this module).
 
         Raises:
-            ValueError: if a merged weight is not finite in the dtype of the
-                parameters (e.g. ``d_{k-1} - d_k`` above about 88 in float32),
-                although the unmerged network may still evaluate finitely.
+            ValueError: if a merged weight overflows ("not finite") in the
+                dtype of the parameters (e.g. ``|d_{k-1} - d_k|`` above about
+                88 in float32), although the unmerged network may still
+                evaluate finitely; if a row of a merged weight loses more than
+                rounding precision to underflow ("underflow", e.g. a float16
+                output gain below about ``1e-3``); or if a bias is not finite.
         """
         s2 = math.sqrt(2.0)
+        dtype, device = self.out_bias.dtype, self.out_bias.device
         mods = []
-        linears = []
-        prev = None  # (A, d) of the previous sandwich layer
+        prev = None  # (A, d) of the previous sandwich layer, float64
+        i = 0
+
+        def linear(P: Tensor, E: Tensor, bias: Tensor, col: Optional[Tensor] = None) -> nn.Linear:
+            W = self._merge(P, E, dtype, i, col)
+            if not torch.isfinite(bias).all():
+                raise ValueError(f"bias of linear layer {i} is not finite")
+            lin = nn.Linear(W.shape[1], W.shape[0], dtype=dtype, device=device)
+            lin.weight.copy_(W)
+            lin.bias.copy_(bias)
+            return lin
+
+        wd = _float64_device(device)  # float64 merge on the CPU for mps modules
+
+        def f64(t: Tensor) -> Tensor:
+            return t.detach().to(wd).double()
+
         for layer in self.layers:
-            A, B = _cayley(layer.X, layer.Y)
+            A, B = _cayley(f64(layer.X), f64(layer.Y))
+            d = f64(layer.d)
             if prev is None:  # W_0 = sqrt(2 gamma) Psi_0^{-1} B_0
-                W = (s2 * math.sqrt(self.gamma)) * torch.exp(-layer.d)[:, None] * B
+                P = (s2 * math.sqrt(self.gamma)) * B
+                E = (-d)[:, None].expand_as(P)
             else:  # W_k = 2 Psi_k^{-1} B_k A_{k-1}^T Psi_{k-1}
                 A_prev, d_prev = prev
-                W = 2.0 * (B @ A_prev.T) * torch.exp(d_prev[None, :] - layer.d[:, None])
-            lin = nn.Linear(W.shape[1], W.shape[0], dtype=W.dtype, device=W.device)
-            lin.weight.copy_(W)
-            lin.bias.copy_(layer.b)
-            linears.append(lin)
-            mods += [lin, layer.act]
-            prev = (A, layer.d)
+                P = 2.0 * (B @ A_prev.T)
+                E = d_prev[None, :] - d[:, None]
+            # column exponents d_{k-1}: the inputs of W_k carry exp(-d_{k-1}) (see _merge)
+            mods += [linear(P, E, layer.b, None if prev is None else prev[1]), copy.deepcopy(layer.act)]
+            prev = (A, d)
+            i += 1
         # W_L = g sqrt(2 gamma) B_L A_{L-1}^T Psi_{L-1}
         A_prev, d_prev = prev
-        W = (s2 * self._output_weight()) @ A_prev.T * torch.exp(d_prev)[None, :]
-        lin = nn.Linear(W.shape[1], W.shape[0], dtype=W.dtype, device=W.device)
-        lin.weight.copy_(W)
-        lin.bias.copy_(self.out_bias)
-        linears.append(lin)
-        mods.append(lin)
-        for i, lin in enumerate(linears):
-            if not (torch.isfinite(lin.weight).all() and torch.isfinite(lin.bias).all()):
-                raise ValueError(
-                    f"merged weights of linear layer {i} are not finite in {lin.weight.dtype} "
-                    "(the scales exp(d) of consecutive sandwich layers differ too much); "
-                    "convert the module to float64 before to_sequential() / freeze() / export"
-                )
+        _, B_L = _cayley(f64(self.out_X), f64(self.out_Y))
+        g = f64(self.out_gain.value())
+        P = (s2 * math.sqrt(self.gamma)) * g * (B_L @ A_prev.T)
+        E = d_prev[None, :].expand_as(P)
+        mods.append(linear(P, E, self.out_bias, d_prev))
         seq = nn.Sequential(*mods)
         seq.requires_grad_(False)
         return seq
+
+    @staticmethod
+    def _merge(
+        P: Tensor, E: Tensor, dtype: torch.dtype, index: int, col: Optional[Tensor] = None
+    ) -> Tensor:
+        """``P * exp(E)`` in log space (float64), cast to ``dtype``; rejects overflow and lossy underflow.
+
+        Overflow: any coefficient above ``finfo(dtype).max`` is rejected.
+
+        Underflow is judged per row ``i`` (one output unit) by the
+        contribution of each coefficient, not by its size alone. ``col`` holds
+        the column exponents ``c_j`` (``d_{k-1,j}`` for the merged weights
+        ``W_k`` and ``W_L``; zero, the default, for ``W_0``, whose input is
+        the data): the input of column ``j`` carries the factor ``exp(-c_j)``
+        (the ``Psi_{k-1}^{-1}`` of the previous layer's pre-activation), so a
+        coefficient that underflows because ``c_j`` is small multiplies a
+        correspondingly large input. Coefficient and error are therefore
+        rescaled by ``exp(-c_j)`` before they are compared: a coefficient
+        ``w_ij`` below the smallest normal number ``tiny`` becomes a subnormal
+        or zero with an absolute error of at most ``min(|w_ij|, tiny * eps / 2)``;
+        the row is rejected if the sum of these errors times ``exp(-c_j)``
+        exceeds ``eps / 2 * max_j |w_ij| exp(-c_j)``, i.e. half an ulp of
+        the row's largest contribution, which ordinary rounding already costs.
+        The input scales are taken as ``exp(-c_j)`` times a common factor;
+        a bias of the previous layer can only enlarge the inputs of columns
+        with large ``c_j``, whose coefficients are large, so it can make the
+        test stricter but not more lenient. Thus small coefficients next to
+        comparable large contributions (typical in float16, where ``tiny`` is
+        6.1e-5) are accepted, while a row whose contributions all lie below
+        ``tiny`` (it would vanish or keep no precision), or a coefficient that
+        underflows because its input is scaled up, is rejected. Rows with
+        ``P_i = 0`` (e.g. a zero gain) stay exactly zero.
+
+        Raises:
+            ValueError: if a coefficient is not finite in float64, a nonzero
+                coefficient lies above ``finfo(dtype).max`` ("not finite"), or
+                a row loses more than rounding precision to underflow
+                ("underflows").
+        """
+        if not (torch.isfinite(P).all() and torch.isfinite(E).all()):
+            raise ValueError(f"merged weights of linear layer {index} are not finite")
+        nz = P != 0
+        log_mag = torch.where(nz, torch.log(P.abs().where(nz, torch.ones_like(P))) + E, torch.zeros_like(P))
+        fi = torch.finfo(dtype)
+        if bool((nz & (log_mag > math.log(fi.max))).any()):
+            raise ValueError(
+                f"merged weights of linear layer {index} are not finite in {dtype} "
+                "(the scales exp(d) of consecutive sandwich layers differ too much); "
+                "convert the module to float64 before to_sequential() / freeze() / export"
+            )
+        log_tiny = math.log(fi.tiny)
+        small = nz & (log_mag < log_tiny)
+        if bool(small.any()):
+            # Contributions (coefficient times input scale exp(-c_j)) relative to the
+            # row's largest contribution, in log space, so nothing underflows in
+            # float64 either, also for dtype=float64.
+            shift = torch.zeros_like(log_mag) if col is None else col.to(log_mag)[None, :].expand_as(log_mag)
+            if not torch.isfinite(shift).all():
+                raise ValueError(f"merged weights of linear layer {index} are not finite")
+            neg_inf = torch.full_like(log_mag, -math.inf)
+            row_max = torch.where(nz, log_mag - shift, neg_inf).amax(dim=1, keepdim=True)  # -inf for zero rows
+            log_err = torch.minimum(log_mag, torch.full_like(log_mag, log_tiny + math.log(fi.eps / 2)))
+            rel_err = torch.where(small, torch.exp(log_err - shift - row_max), torch.zeros_like(log_mag)).sum(dim=1)
+            bad = rel_err > fi.eps / 2
+            if bool(bad.any()):
+                row = int(bad.nonzero()[0, 0])
+                raise ValueError(
+                    f"merged weights of linear layer {index} underflow in {dtype}: row {row} would lose "
+                    f"more than rounding precision of its largest contribution to coefficients below "
+                    f"the smallest normal number {fi.tiny:.3g} (a tiny output "
+                    "gain, or scales exp(d) of consecutive sandwich layers that differ too much); "
+                    "convert the module to a wider dtype (float32 / float64) before "
+                    "to_sequential() / freeze() / export"
+                )
+        W = torch.where(nz, torch.sign(P) * torch.exp(log_mag), torch.zeros_like(P))
+        return W.to(dtype)
 
 
 class FrozenLipschitzMLP(nn.Module):
@@ -747,7 +907,10 @@ class FrozenLipschitzMLP(nn.Module):
         self.piecewise_affine = net.piecewise_affine
         self.net = net.to_sequential()
         self.register_buffer(
-            "bound_", torch.tensor(net._lipschitz_upper_bound(), dtype=torch.float64, device=net.out_bias.device)
+            "bound_",
+            torch.tensor(
+                net._lipschitz_upper_bound(), dtype=torch.float64, device=_float64_device(net.out_bias.device)
+            ),
         )
         self.train(net.training)
         self.register_load_state_dict_pre_hook(FrozenLipschitzMLP._check_loaded_bound)
@@ -773,10 +936,8 @@ class FrozenLipschitzMLP(nn.Module):
             raise ValueError(f"{prefix}bound_ must be finite and in [0, {hi:g}], got {bound}")
 
     def _apply(self, fn, recurse=True):
-        # bound_ follows the device but stays float64 under .float() / .half().
-        bound = self._buffers["bound_"]
-        super()._apply(fn, recurse)
-        self._buffers["bound_"] = bound.to(device=self.net[0].weight.device)
+        # bound_ follows the device but stays float64 (see LipschitzMLP._apply).
+        _apply_keeping_float64(self, "bound_", fn, recurse, lambda: self.net[0].weight.device)
         return self
 
     def forward(self, x: Tensor, context: Optional[Tensor] = None) -> Tensor:

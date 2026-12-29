@@ -24,10 +24,22 @@ uses [semantic versioning](https://semver.org/).
   stack (piecewise affine with ReLU) for verification; `freeze()` /
   `freeze_conditioners` give solve-free copies, which `to_onnx` (with
   `freeze_linear=True`, the default) uses so flows with this conditioner
-  can be exported. The merged weights combine the layer scales as
-  `exp(d_{k-1} - d_k)`; if they are still not finite in the parameter dtype,
+  can be exported. The Cayley transform is evaluated in float64 (float32
+  loses the identity in `I + Y^T Y` for large `Y`; on `mps`, which has no
+  float64, on the CPU). The merged weights are computed in float64 log
+  space; if a merged coefficient overflows in the parameter dtype, or a row
+  loses more than rounding precision to underflow (judged by contribution:
+  each coefficient is weighted with the input scale `exp(-d_{k-1,j})` of its
+  column, so a coefficient that underflows because its input is scaled up
+  is rejected, as is a row lying entirely below the smallest normal number),
   `to_sequential()` / `freeze()` raise `ValueError` instead of returning a
-  network with infinite weights. Snapshots have `requires_grad=False`, the
+  network that computes a different function. Small coefficients next to
+  comparable large contributions (common in float16) are kept as
+  subnormals. The float64 buffers `gamma_` / `bound_` stay float64 under
+  `.half()` / `.float()` and are never passed to the conversion function, so
+  modules (and flows containing them) can be moved to `mps`, where the
+  buffers stay on the CPU. Activation modules are copied (into the layers and into
+  snapshots). Snapshots have `requires_grad=False`, the
   frozen copy stores its bound in the state_dict (`bound_`, float64; a loaded
   value that is not finite or outside `[0, 100]` raises `ValueError`), and a
   conditioner shared by several couplings is frozen under every alias.

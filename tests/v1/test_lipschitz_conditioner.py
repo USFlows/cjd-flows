@@ -429,6 +429,281 @@ def test_to_sequential_merges_scales_in_log_space():
         torch.testing.assert_close(seq(x), net(x), rtol=1e-5, atol=1e-6)
 
 
+def test_cayley_float32_large_Y_not_singular():
+    """Review PR #151 (2nd round) #1: in float32, I + Y^T Y with Y = [[4096, 4096]] rounds to a
+    rank-one matrix; the transform must still be exact (float64 working precision)."""
+    X = torch.zeros(2, 2)
+    Y = torch.tensor([[4096.0, 4096.0]])
+    A, B = _cayley(X, Y)
+    assert A.dtype == torch.float32 and B.dtype == torch.float32
+    A64, B64 = _cayley(X.double(), Y.double())
+    torch.testing.assert_close(A.double(), A64, atol=1e-6, rtol=0)
+    torch.testing.assert_close(B.double(), B64, atol=1e-6, rtol=0)
+    Q = torch.cat([A.T, B.T], dim=0)
+    torch.testing.assert_close(Q.T @ Q, torch.eye(2), atol=1e-6, rtol=0)
+    # the layer evaluates, has gradients and stays 1-Lipschitz
+    layer = SandwichLayer(1, 2)
+    with torch.no_grad():
+        layer.X.zero_()
+        layer.Y.copy_(Y)
+    u = torch.tensor([[0.3], [-1.2], [2.0]], requires_grad=True)
+    out = layer(u)
+    assert torch.isfinite(out).all()
+    out.sum().backward()
+    assert torch.isfinite(layer.Y.grad).all() and torch.isfinite(u.grad).all()
+    with torch.no_grad():
+        h = layer(u)
+        dist_in = torch.cdist(u, u)
+        dist_out = torch.cdist(h, h)
+        assert (dist_out <= dist_in * (1 + 1e-5) + 1e-6).all()
+
+
+def test_to_sequential_rejects_underflowing_merge():
+    """Review PR #151 (2nd round) #2: exp(d0 - d1) = exp(-120) underflows float32 to zero, so the
+    snapshot would output 0 while the live network output is clearly nonzero -> ValueError."""
+    net = _two_scalar_layers(-60.0, 60.0)
+    x = torch.tensor([[1.0]])
+    with torch.no_grad():
+        live = net(x)
+    assert abs(float(live)) > 0.1  # clearly nonzero (output bias is 0); the zero weight would give 0
+    with pytest.raises(ValueError, match="underflow in torch.float32"):
+        net.to_sequential()
+    with pytest.raises(ValueError, match="underflow in torch.float32"):
+        net.freeze()
+    # in float64 the same parameters merge exactly and reproduce the network
+    net64 = net.double()
+    with torch.no_grad():
+        torch.testing.assert_close(net64.to_sequential()(x.double()), net64(x.double()))
+        torch.testing.assert_close(net64.freeze()(x.double()), net64(x.double()))
+
+
+def test_freeze_float16_default_init():
+    """Internal review A: float16 merged weights of a 256-wide network contain many nonzero
+    coefficients below finfo(float16).tiny (6.1e-5); they are negligible next to the rest of
+    their row and must not make freeze() fail. The snapshot matches the float64 network
+    within float16 tolerance."""
+    torch.manual_seed(0)
+    net = set_gain(LipschitzMLP(8, 8, hidden=(256, 256)), 1.0)
+    net64 = LipschitzMLP(8, 8, hidden=(256, 256)).double()
+    net64.load_state_dict(net.state_dict())
+    half = net.half()
+    seq = half.to_sequential()
+    tiny = torch.finfo(torch.float16).tiny
+    w = torch.cat([lin.weight.flatten() for lin in seq if isinstance(lin, nn.Linear)])
+    assert w.dtype == torch.float16
+    assert bool(((w != 0) & (w.abs() < tiny)).any())  # the path of the finding is exercised
+    frozen = half.freeze()
+    x = torch.randn(16, 8, dtype=torch.float64)
+    with torch.no_grad():
+        ref = net64(x)
+        out = frozen(x.half()).double()
+    assert ref.abs().max() > 0.05
+    torch.testing.assert_close(out, ref, atol=2e-3, rtol=1e-2)
+
+
+def test_to_sequential_float16_rejects_vanishing_row():
+    """A float16 output gain of 1e-5 puts every coefficient of the last merged weight below
+    tiny: the rows would vanish / keep no precision -> ValueError naming the cause."""
+    torch.manual_seed(0)
+    net = set_gain(LipschitzMLP(3, 2, hidden=(16,)), 1e-5).half()
+    with pytest.raises(ValueError, match="linear layer 1 underflow in torch.float16.*output gain"):
+        net.freeze()
+    # with a normal gain the same network freezes
+    set_gain(net, 1.0)
+    net.freeze()
+
+
+def test_merge_underflow_is_relative_to_row():
+    """_merge: small coefficients next to a large one pass (stored as subnormals); a row
+    that lies (almost) entirely below tiny is rejected; zero rows stay zero; float64 too."""
+    merge = LipschitzMLP._merge
+    for dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+        fi = torch.finfo(dtype)
+        n = 64
+        E = torch.full((2, n), math.log(fi.tiny) - 3.0, dtype=torch.float64)  # all below tiny
+        E[0, 0] = 0.0  # row 0: one coefficient of magnitude 1 -> the small ones are negligible
+        P = torch.ones(2, n, dtype=torch.float64)
+        P[1] = 0.0  # zero row (e.g. zero gain)
+        W = merge(P, E, dtype, 0)
+        assert W.dtype == dtype
+        assert W[0, 0] == 1 and (W[1] == 0).all()
+        assert bool(((W[0, 1:] != 0) & (W[0, 1:].abs() < fi.tiny)).all())  # kept as subnormals
+        # row 1 nonzero with every coefficient below tiny (it would vanish) -> rejected
+        P_bad = torch.ones(2, n, dtype=torch.float64)
+        with pytest.raises(ValueError, match=rf"underflow in {dtype}: row 1 "):
+            merge(P_bad, E, dtype, 0)
+        # a row max just above tiny with many subnormal neighbours loses precision -> rejected
+        P_edge = torch.ones(1, n, dtype=torch.float64)
+        E_edge = torch.full((1, n), math.log(fi.tiny) - 0.5, dtype=torch.float64)
+        E_edge[0, 0] = math.log(fi.tiny) + 0.1
+        with pytest.raises(ValueError, match="underflow"):
+            merge(P_edge, E_edge, dtype, 0)
+
+
+def test_float64_work_on_cpu_for_mps(monkeypatch):
+    """Internal review B: backends without float64 (mps) do the float64 Cayley solve and the
+    merge on the CPU; other devices keep their own device."""
+    from cjd_flows import conditioners as C
+
+    assert C._float64_device(torch.device("mps")) == torch.device("cpu")
+    assert C._float64_device(torch.device("mps:0")) == torch.device("cpu")
+    assert C._float64_device(torch.device("cpu")) == torch.device("cpu")
+    assert C._float64_device(torch.device("cuda:1")) == torch.device("cuda:1")
+    # _cayley, to_sequential and the float64 buffers route through the helper
+    calls = []
+    real = C._float64_device
+
+    def spy(device):
+        calls.append(torch.device(device))
+        return real(device)
+
+    monkeypatch.setattr(C, "_float64_device", spy)
+    torch.manual_seed(0)
+    net = set_gain(LipschitzMLP(3, 2, hidden=(4,)), 1.0)
+    x = torch.randn(5, 3)
+    A, B = _cayley(net.out_X, net.out_Y)
+    assert A.device == net.out_X.device and A.dtype == torch.float32
+    assert calls
+    calls.clear()
+    frozen = net.freeze()
+    assert len(calls) >= 3  # merge, Cayley transforms, bound_ buffer
+    calls.clear()
+    net.float()
+    assert calls  # gamma_ buffer placement
+    with torch.no_grad():
+        torch.testing.assert_close(frozen(x), net(x), rtol=1e-5, atol=1e-6)
+
+
+def _mixed_scale_net(d0, d1):
+    """hidden=(2, 1): first layer scales exp(d0) per unit, second exp(d1); zero biases, gain tanh(1)."""
+    net = LipschitzMLP(1, 1, hidden=(2, 1), gamma=1.0)
+    with torch.no_grad():
+        for layer, d in zip(net.layers, (d0, d1)):
+            layer.X.zero_()
+            layer.Y.fill_(-0.5)
+            layer.d.copy_(torch.tensor(d))
+            layer.b.zero_()
+        net.out_X.zero_()
+        net.out_Y.fill_(-0.5)
+        net.out_gain.theta.fill_(1.0)
+    return net
+
+
+@pytest.mark.parametrize(
+    "dtype, d0, d1",
+    [(torch.float32, [-60.0, 0.0], [60.0]), (torch.float16, [-8.0, 0.0], [8.0])],
+)
+def test_to_sequential_rejects_underflow_of_scaled_up_input(dtype, d0, d1):
+    """Internal re-review #1: in W_1 the coefficient of unit 0 (exp(d0[0] - d1)) underflows while
+    the row maximum (unit 1) is normal; the input of unit 0 carries exp(-d0[0]), so its
+    contribution carries the output (dropping it halved the float32 output). -> ValueError."""
+    net64 = _mixed_scale_net(d0, d1).double()
+    x = torch.tensor([[0.5], [0.25], [1.0]], dtype=torch.float64)
+    with torch.no_grad():
+        ref = net64(x)
+        assert ref.abs().min() > 0.05
+        torch.testing.assert_close(net64.freeze()(x), ref)  # float64 merges exactly
+        low = _mixed_scale_net(d0, d1).to(dtype)
+        live = low(x.to(dtype)).double()
+    torch.testing.assert_close(live, ref, rtol=5e-3, atol=0)  # the live low-precision net is fine
+    with pytest.raises(ValueError, match=f"linear layer 1 underflow in {dtype}"):
+        low.to_sequential()
+    with pytest.raises(ValueError, match="underflow"):
+        low.freeze()
+
+
+def test_merge_underflow_weighs_column_scale():
+    """_merge: the same small coefficient is negligible if its input is not scaled up (col = 0)
+    and rejected if its column exponent says its input is exp(+100) larger (contribution
+    ~exp(-7) of the row's largest, far above half an ulp)."""
+    merge = LipschitzMLP._merge
+    fi = torch.finfo(torch.float32)
+    P = torch.ones(1, 2, dtype=torch.float64)
+    E = torch.tensor([[math.log(fi.tiny) - 20.0, 0.0]], dtype=torch.float64)
+    W = merge(P, E, torch.float32, 0)  # 1 next to ~1e-47: negligible
+    assert W[0, 1] == 1 and W[0, 0] == 0
+    assert merge(P, E, torch.float32, 0, torch.zeros(2, dtype=torch.float64))[0, 1] == 1
+    col = torch.tensor([-100.0, 0.0], dtype=torch.float64)  # input of column 0 is exp(100) larger
+    with pytest.raises(ValueError, match="underflow in torch.float32: row 0 "):
+        merge(P, E, torch.float32, 0, col)
+    # a column with a larger input scale but a normal coefficient is fine
+    E_ok = torch.tensor([[-80.0, 0.0]], dtype=torch.float64)
+    W = merge(P, E_ok, torch.float32, 0, col)
+    torch.testing.assert_close(W, torch.exp(E_ok).float())
+
+
+def _float64_hostile(t):
+    """Stands in for ``t.to("mps")``: mps raises for float64 tensors."""
+    if t.dtype == torch.float64:
+        raise TypeError("Cannot convert a MPS Tensor to float64 dtype")
+    return t
+
+
+def test_apply_hides_float64_buffers_from_fn():
+    """Internal re-review #2: .to("mps") applies fn to every buffer; the float64 gamma_ / bound_
+    must never reach fn, otherwise the module cannot be moved to mps at all."""
+    torch.manual_seed(0)
+    net = set_gain(LipschitzMLP(3, 2, hidden=(4,)), 0.5)
+    frozen = net.freeze()
+    for mod, name in ((net, "gamma_"), (frozen, "bound_")):
+        keys = list(mod.state_dict())
+        value = float(getattr(mod, name))
+        mod._apply(_float64_hostile)  # must not raise
+        buf = getattr(mod, name)
+        assert buf.dtype == torch.float64 and float(buf) == value
+        assert list(mod.state_dict()) == keys  # key order kept
+    # a whole flow containing the conditioner moves too
+    coupling = SplitAdditiveCoupling((4,), lambda a, b: LipschitzMLP(a, b, hidden=(4,)), split="channel")
+    coupling._apply(_float64_hostile)
+    # if fn fails on another tensor, the buffer is restored unchanged
+    def broken(t):
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        net._apply(broken)
+    assert net.gamma_.dtype == torch.float64 and float(net.gamma_) == net.gamma
+
+
+def test_to_sequential_keeps_exact_zero_weights():
+    """Zero-initialized gain: the last merged weight is exactly zero and is not rejected as underflow."""
+    torch.manual_seed(0)
+    net = perturb(LipschitzMLP(3, 2, hidden=(4, 4)), scale=0.5)
+    with torch.no_grad():
+        net.out_gain.theta.zero_()
+        net.out_bias.zero_()
+        for layer in net.layers:
+            layer.d.fill_(30.0)  # large but equal scales
+        net.layers[0].d.fill_(-30.0)  # first merge exp(-60) is representable in float32
+    seq = net.to_sequential()
+    assert (seq[-1].weight == 0).all()
+    x = torch.randn(5, 3)
+    with torch.no_grad():
+        torch.testing.assert_close(seq(x), net(x))
+
+
+def test_snapshot_activation_is_independent():
+    """Review PR #151 (2nd round) #3: the snapshot (and the live network) copy the activation."""
+    torch.manual_seed(0)
+    act = nn.LeakyReLU(0.1)
+    net = set_gain(perturb(LipschitzMLP(3, 3, hidden=(4, 4), activation=act)), 1.0)
+    x = torch.randn(16, 3)
+    frozen = net.freeze()
+    seq = net.to_sequential()
+    with torch.no_grad():
+        ref_live, ref_frozen, ref_seq = net(x), frozen(x), seq(x)
+    act.negative_slope = 0.9  # the caller's object
+    for layer in net.layers:
+        layer.act.negative_slope = 0.5  # the live network's activations
+    with torch.no_grad():
+        torch.testing.assert_close(frozen(x), ref_frozen, rtol=0, atol=0)
+        torch.testing.assert_close(seq(x), ref_seq, rtol=0, atol=0)
+        assert not torch.allclose(net(x), ref_live)  # the live network did change
+    # the caller's object is not shared with the live network either
+    net2 = LipschitzMLP(3, 3, hidden=(4,), activation=act)
+    assert all(layer.act is not act for layer in net2.layers)
+    assert all(m is not layer.act for m in seq for layer in net.layers)
+
+
 def test_frozen_snapshot_not_trainable():
     """Review PR #151 #2: the frozen snapshot has no trainable parameters, so its bound cannot be voided."""
     torch.manual_seed(0)
