@@ -23,6 +23,7 @@ data to latent (the normalizing direction used for likelihoods),
    scores
    conformal
    conformal_cond
+   oneclass
    evaluation
    export
    io

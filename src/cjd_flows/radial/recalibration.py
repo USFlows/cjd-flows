@@ -58,7 +58,7 @@ from typing import Callable, Iterator, List, Optional, Tuple
 import torch
 from torch import Tensor
 
-from cjd_flows.core import Flow, StandardNormal
+from cjd_flows.core import Flow, StandardNormal, check_likelihood_fitted
 
 from ._numerics import safe_log
 from .base import RadialBase
@@ -780,6 +780,8 @@ def recalibrate_flow(flow: Flow, x_cal: Tensor, context: Optional[Tensor] = None
     # Only the wrapper's own flag: train() would recurse into the bijection,
     # which is shared with ``flow`` and may have deliberately mixed modes.
     new.training = flow.training
+    # the map f is unchanged, so is the objective it was trained with
+    new.objective = getattr(flow, "objective", new.objective)
     return new
 
 
@@ -820,6 +822,7 @@ def recalibration_report(
     x: Tensor,
     context: Optional[Tensor] = None,
     batch_size: int = 1024,
+    allow_unfitted_likelihood: bool = False,
 ) -> RecalibrationReport:
     """L-ECE, KS distance of the PIT and mean NLL of a flow before and after recalibration.
 
@@ -832,10 +835,21 @@ def recalibration_report(
         x: evaluation data ``(N, *event_shape)``.
         context: optional context.
         batch_size: evaluation batch size.
+        allow_unfitted_likelihood: report the NLL also for flows whose
+            likelihood was not fitted (see below).
 
     Returns:
         A :class:`RecalibrationReport`.
+
+    Raises:
+        ValueError: if either flow was trained with an objective other than
+            maximum likelihood (e.g. :func:`cjd_flows.oneclass.fit_minimal_volume`)
+            without :func:`cjd_flows.oneclass.refit_base`, unless
+            ``allow_unfitted_likelihood=True``. :func:`recalibrate_flow` keeps
+            the objective of the original flow.
     """
+    check_likelihood_fitted(flow, "recalibration_report", allow_unfitted_likelihood)
+    check_likelihood_fitted(recalibrated, "recalibration_report", allow_unfitted_likelihood)
     pit0 = latent_pit(flow, x, context, batch_size)
     pit1 = latent_pit(recalibrated, x, context, batch_size)
     return RecalibrationReport(

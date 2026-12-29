@@ -19,8 +19,11 @@
 # Internal review gate: before anything is pushed, a separate reviewer (Opus,
 # fresh context) reviews the change against .github/agent/review-checklist.md
 # and the paper; if it finds problems, the implementer fixes them in a second
-# session. The checklist collects the kinds of mistakes code reviews found on
-# earlier agent PRs.
+# session. If that session changed files, the reviewer checks the fixes and
+# the code they added once more (re-review), and the implementer gets one more
+# fix session for what is still open. The checklist collects the kinds of
+# mistakes code reviews found on earlier agent PRs. The host-side steps between
+# the sessions are .github/agent/review-prepare.sh and review-read.sh.
 #
 # Two jobs, so that the agent never holds a token with write access:
 #   1. `implement` (read-only token): the agent edits the working tree and runs
@@ -160,14 +163,16 @@ jobs:
           # issue-triggered runs write to the cache scope of the default branch.
           enable-cache: false
 
-      - name: Install (core dependencies, CPU torch)
+      - name: Install (eval and onnx extras, CPU torch)
         # The venv's interpreter is bound read-only into the sandbox, so it must
         # not live in the runner temp dir (setup-uv >= 7 installs Python to
         # $RUNNER_TEMP/uv-python-dir); sbx-setup.sh refuses such a bind.
+        # The extras are installed here, before the sandbox (no network) is
+        # set up, so that the agents can run the scipy/sklearn and ONNX tests.
         run: |
           export UV_PYTHON_INSTALL_DIR="$HOME/.local/share/uv/python"
           uv venv
-          uv pip install -e . --group dev
+          uv pip install -e ".[eval,onnx]" --group dev
 
       - name: Set up the sandbox and test it
         # sbx and its configuration (workspace path, read-only binds) are
@@ -179,8 +184,11 @@ jobs:
           # The agent's only way to run commands: the sbx MCP server, started
           # with an empty environment.
           printf '%s\n' '{"mcpServers": {"sbx": {"command": "/usr/bin/env", "args": ["-i", "/usr/bin/python3", "-I", "/usr/local/lib/sbx/sbx_mcp.py"]}}}' > "$RUNNER_TEMP/sbx-mcp.json"
-          # The review checklist as of develop (the PR branch may be older).
+          # The review checklist and the host-side review scripts as of develop
+          # (the PR branch may be older, and agents can edit the workspace).
           cp .github/agent/review-checklist.md "$RUNNER_TEMP/checklist.md"
+          install -d "$RUNNER_TEMP/agent-bin"
+          install -m 0555 .github/agent/review-prepare.sh .github/agent/review-read.sh "$RUNNER_TEMP/agent-bin/"
 
       - name: Switch to the PR branch (revision mode)
         if: steps.plan.outputs.mode == 'revision'
@@ -449,27 +457,9 @@ jobs:
             Finish with a short summary of what you did.
 
       - name: Prepare the internal review
-        # Accept the agent's .agent only as a real directory before writing to
-        # it (a symlink could redirect the write to a host file). The diff
-        # base comes from the trusted copy, not from .agent/.
-        run: |
-          if [ -L .agent ] || [ ! -d .agent ]; then echo "::error::.agent is not a directory"; exit 1; fi
-          base=$(cat "$RUNNER_TEMP/diff_base")
-          git add -A
-          git diff --cached "$base" > "$RUNNER_TEMP/change.diff"
-          git diff --cached --stat "$base"
-          # Snapshot of the tree: the reviewer may only write its report, but
-          # mcp__sbx__run can write to the workspace.
-          git write-tree > "$RUNNER_TEMP/pre_review_tree"
-          git reset -q
-          rm -f .agent/review.md .agent/change.diff .agent/checklist.md
-          cp "$RUNNER_TEMP/change.diff" .agent/change.diff
-          cp "$RUNNER_TEMP/checklist.md" .agent/checklist.md  # the trusted version again
-          # Likewise for .agent/ (ignored by git): description, reply, task,
-          # findings and checklist are restored after the review. Taken after
-          # the old report is removed, so no stale review.md comes back.
-          rm -rf "$RUNNER_TEMP/agent_snapshot"
-          cp -a .agent "$RUNNER_TEMP/agent_snapshot"
+        # Writes the diff and the trusted checklist into .agent/ and snapshots
+        # the tree and .agent/ (restored by review-read.sh).
+        run: '"$RUNNER_TEMP/agent-bin/review-prepare.sh" 1'
 
       - name: "Agent: internal review"
         uses: anthropics/claude-code-action@v1
@@ -522,36 +512,9 @@ jobs:
             Finish with the number of findings by severity.
 
       - name: Read the review
+        # Keeps only the report; undoes any other change of the reviewer.
         id: review
-        run: |
-          # Undo any change the reviewer made: keep only its report, restore
-          # .agent/ from the snapshot and the tree from the pre-review state.
-          rm -f "$RUNNER_TEMP/review_raw.md"
-          if [ ! -L .agent ] && [ -d .agent ] && [ -f .agent/review.md ] && [ ! -L .agent/review.md ]; then cp --no-dereference .agent/review.md "$RUNNER_TEMP/review_raw.md"; fi
-          rm -rf .agent
-          cp -a "$RUNNER_TEMP/agent_snapshot" .agent
-          rm -f .agent/review.md
-          if [ -f "$RUNNER_TEMP/review_raw.md" ]; then cp "$RUNNER_TEMP/review_raw.md" .agent/review.md; fi
-          tree=$(cat "$RUNNER_TEMP/pre_review_tree")
-          git add -A
-          if [ "$(git write-tree)" != "$tree" ]; then
-            echo "::warning::the reviewer changed files; restoring the implementer's tree"
-            git diff --cached --stat "$tree"
-            git read-tree --reset -u "$tree"
-          fi
-          git reset -q
-          python3 -I - <<'EOF' >> "$GITHUB_OUTPUT"
-          import os, re, shutil, sys
-          p = ".agent/review.md"
-          if os.path.islink(".agent") or os.path.islink(p) or not os.path.isfile(p):
-              print("::warning::the reviewer wrote no .agent/review.md", file=sys.stderr)
-              print("findings=unknown"); sys.exit(0)
-          shutil.copyfile(p, os.path.join(os.environ["RUNNER_TEMP"], "internal_review.md"), follow_symlinks=False)
-          first = open(p, encoding="utf-8", errors="replace").readline()
-          m = re.fullmatch(r"Findings:\s*(\d+)\s*", first)
-          print(f"findings={m.group(1) if m else 'unknown'}")
-          EOF
-          tail -1 "$GITHUB_OUTPUT"
+        run: '"$RUNNER_TEMP/agent-bin/review-read.sh" 1'
 
       - name: "Agent: fix the internal review findings"
         if: steps.review.outputs.findings != '0'
@@ -581,12 +544,130 @@ jobs:
                cause and add a regression test that fails without the fix; check
                whether the same mistake occurs elsewhere in the change. If it is not
                correct, leave the code and say why. Do not rewrite unrelated parts.
+               Code you add for a fix (a new class, function, wrapper or export
+               path) is new code: apply every item of .agent/checklist.md to it,
+               in particular state_dict and buffers, dtype and device, export,
+               preconditions and edge cases, and test it as thoroughly as the
+               original change. The reviewer will check your fixes again.
             3. Run `python -m pytest -m "not slow and not gpu" -n auto` and
                `ruff check .` with mcp__sbx__run until both pass.
             4. Do not commit or push. Update .agent/pr_body.md so that it describes the
                code as it is now, and add or replace a section "Internal review" with
                one line per finding: severity, what it said, fixed / not changed and
                why. ${{ steps.plan.outputs.mode == 'revision' && 'Also append the same list to .agent/review_response.md under the heading "Internal review".' || '' }}
+
+            Tools: Read, Glob, Grep, Edit and Write (inside the repository only), and
+            mcp__sbx__run for one shell command in the sandbox (no internet, no Bash
+            tool); WebFetch/WebSearch for papers.
+
+            Finish with a short summary of what you did.
+
+      - name: Prepare the re-review
+        # Only if the fix session changed files: the fixes and the code they
+        # added have not been reviewed yet.
+        id: prep2
+        if: steps.review.outputs.findings != '0'
+        run: '"$RUNNER_TEMP/agent-bin/review-prepare.sh" 2'
+
+      - name: "Agent: re-review of the fixes"
+        if: steps.review.outputs.findings != '0' && steps.prep2.outputs.skip == 'false'
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          show_full_output: ${{ inputs.debug == true }}
+          settings: ${{ env.AGENT_SETTINGS }}
+          claude_args: |
+            --model ${{ env.REVIEW_MODEL }}
+            --max-turns 80
+            --permission-mode default
+            --setting-sources user
+            --mcp-config ${{ runner.temp }}/sbx-mcp.json
+            --strict-mcp-config
+            --allowedTools "Read,Glob,Grep,Edit(./.agent/review.md),WebSearch,WebFetch,mcp__sbx__run"
+          prompt: |
+            You are the code reviewer of the repository ${{ github.repository }}. An
+            implementation agent changed the working tree to implement the proposal in
+            .agent/task.md. A first review (.agent/previous_review.md) found problems,
+            and the agent has just tried to fix them. .agent/fix.diff is what the fix
+            changed; .agent/change.diff is the whole change against develop. The
+            section "Internal review" of .agent/pr_body.md says how the agent handled
+            each finding. Nobody has reviewed the fixes yet; fixes often add new code
+            (classes, wrappers, export paths) that is as error-prone as the original.
+
+            1. Read .agent/previous_review.md, .agent/task.md, .agent/checklist.md and
+               .agent/fix.diff, then the code around it.
+            2. For each finding of the first review: is it fixed correctly and
+               completely, with a regression test that fails without the fix? If the
+               agent rejected it, is the reason sound?
+            3. Go through every item of the checklist for the code in fix.diff, as
+               strictly as for new code: state_dict and buffers, dtype and device,
+               export and serialization, preconditions and edge cases, values that
+               are wrong without an error, and claimed properties that no test
+               checks. Report problems outside fix.diff only if the fix caused or
+               worsened them.
+            4. Verify suspicions by running code with mcp__sbx__run (a short
+               `python -c` script, or a test). Report only findings you have
+               confirmed or can argue concretely; no style remarks, no matters of
+               taste, nothing the linter checks. Do not change any file except
+               .agent/review.md.
+            5. Write .agent/review.md. Its first line is exactly `Findings: <n>`, the
+               number of problems still open (an earlier finding that is not fixed
+               counts again; 0 if nothing is open). Then one section per finding, the
+               most severe first: severity (high: wrong result or security; medium:
+               wrong in an edge case, or a claimed property no test checks; low:
+               minor), file and line, what goes wrong with a concrete input, how you
+               confirmed it, and a suggested fix.
+
+            The tool mcp__sbx__run runs one shell command in a sandbox with the
+            project's venv (CPU torch), the repository as working directory and no
+            internet; there is no Bash tool. Use WebFetch/WebSearch for papers.
+
+            Finish with the number of findings by severity.
+
+      - name: Read the re-review
+        id: rereview
+        if: steps.review.outputs.findings != '0' && steps.prep2.outputs.skip == 'false'
+        run: '"$RUNNER_TEMP/agent-bin/review-read.sh" 2'
+
+      - name: "Agent: fix the re-review findings"
+        # The last session; what it changes is reviewed by the maintainer and
+        # Copilot on the PR.
+        if: steps.review.outputs.findings != '0' && steps.prep2.outputs.skip == 'false' && steps.rereview.outputs.findings != '0'
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          show_full_output: ${{ inputs.debug == true }}
+          settings: ${{ env.AGENT_SETTINGS }}
+          claude_args: |
+            --model ${{ steps.plan.outputs.model }}
+            --max-turns 120
+            --permission-mode default
+            --setting-sources user
+            --mcp-config ${{ runner.temp }}/sbx-mcp.json
+            --strict-mcp-config
+            --allowedTools "Read,Glob,Grep,Edit(./**),WebSearch,WebFetch,mcp__sbx__run"
+          prompt: |
+            You are the implementation agent of the repository ${{ github.repository }}.
+            The working tree holds the change for the proposal in .agent/task.md
+            (`git diff $(cat .agent/diff_base)` shows all of it). You have fixed the
+            findings of a first internal review; the reviewer has checked your fixes
+            again and wrote .agent/review.md with what is still open (if it is
+            missing or unreadable, check your fixes yourself against
+            .agent/checklist.md instead).
+
+            1. Read .agent/review.md, .agent/checklist.md and the code concerned.
+            2. Work through the findings one by one. If a finding is correct, fix the
+               cause and add a regression test that fails without the fix; apply the
+               checklist to any code you add. If it is not correct, leave the code
+               and say why. Do not rewrite unrelated parts.
+            3. Run `python -m pytest -m "not slow and not gpu" -n auto` and
+               `ruff check .` with mcp__sbx__run until both pass.
+            4. Do not commit or push. Update .agent/pr_body.md so that it describes the
+               code as it is now, and add to its section "Internal review" one line
+               per finding, marked "(re-review)": severity, what it said, fixed / not
+               changed and why. ${{ steps.plan.outputs.mode == 'revision' && 'Also append the same lines to .agent/review_response.md under the heading "Internal review".' || '' }}
 
             Tools: Read, Glob, Grep, Edit and Write (inside the repository only), and
             mcp__sbx__run for one shell command in the sandbox (no internet, no Bash
@@ -612,7 +693,9 @@ jobs:
             fi
             cp --no-dereference .agent/review_response.md "$RUNNER_TEMP/out/review_response.md"
           fi
-          if [ -f "$RUNNER_TEMP/internal_review.md" ]; then cp "$RUNNER_TEMP/internal_review.md" "$RUNNER_TEMP/out/"; fi
+          for f in internal_review.md internal_review_2.md; do
+            if [ -f "$RUNNER_TEMP/$f" ]; then cp "$RUNNER_TEMP/$f" "$RUNNER_TEMP/out/"; fi
+          done
           git add -A
           if git diff --cached --quiet; then
             # A revision may reject every finding: publish the reply only.

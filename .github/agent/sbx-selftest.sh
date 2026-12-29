@@ -45,6 +45,7 @@ check "cannot overwrite sbx itself"         "! touch \"\$(command -v sbx 2>/dev/
 check "sudo does not work"                  "! sudo -n true"
 check "workspace is writable"               "touch sbx-probe && rm sbx-probe"
 check "venv python imports cjd_flows"       "python -c 'import cjd_flows, torch'"
+check "venv has the eval and onnx extras"   "python -c 'import scipy, sklearn, onnx, onnxruntime, onnxscript'"
 check "pytest runs"                         "python -m pytest -q -p no:cacheprovider tests/v1/test_imports.py"
 check "git diff works (read-only .git)"     "git diff --stat >/dev/null"
 

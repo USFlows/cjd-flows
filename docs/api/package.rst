@@ -13,7 +13,8 @@ The top-level package re-exports the most common objects:
      - Documented in
    * - :class:`~cjd_flows.core.Bijection`, :class:`~cjd_flows.core.Chain`,
        :class:`~cjd_flows.core.Flow`, :class:`~cjd_flows.core.BaseDistribution`,
-       :class:`~cjd_flows.core.StandardNormal`
+       :class:`~cjd_flows.core.StandardNormal`,
+       :class:`~cjd_flows.core.LikelihoodNotFittedWarning`
      - :doc:`core`
    * - :func:`~cjd_flows.models.USFlow`, :func:`~cjd_flows.models.VeriFlow`,
        :func:`~cjd_flows.models.make_base`

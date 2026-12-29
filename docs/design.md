@@ -32,7 +32,7 @@ See `src/cjd_flows/core.py`:
 |---|---|
 | `core.py` | Contract, `Chain`, `Flow`, `StandardNormal` |
 | `testing.py` | `check_bijection`, `jacobian_log_abs_det`, `check_flow_normalization` |
-| `bijections/linear.py` | LU (free / SL(n) unit-det), Householder (efficient), orthogonal (Cayley / matrix-exp), circulant-diagonal (CDFlow, FFT; log-moduli bounded by default so that `cond(W) <= 1e4`, which keeps float32 round trips accurate, overall scale being ActNorm's job), ActNorm (free or zero-sum log-scale), `GlobalScale`, `Shift` (per-coordinate bias, det 1, data init), permutations, all applied channel-wise ("one-star conv") |
+| `bijections/linear.py` | LU (free / SL(n) unit-det), Householder (efficient), orthogonal (Cayley / matrix-exp), circulant-diagonal (CDFlow, FFT; log-moduli bounded by default so that `cond(W) <= 1e4`, which keeps float32 round trips accurate, overall scale being ActNorm's job; every float log-scale bound of `LULinear`, `CirculantDiagonalLinear`, `GINCoupling` and `TransformerAutoregressive` must lie in `[1e-6, 40]`, finite in float32 also after zero-sum centring, whose effective log-scale is below `2 M`; `CirculantDiagonalLinear` multiplies `2m - 1` factors and so needs `M <= 40 / (2m - 1)`; `None` = no bound), ActNorm (free or zero-sum log-scale), `GlobalScale`, `Shift` (per-coordinate bias, det 1, data init), permutations, all applied channel-wise ("one-star conv") |
 | `bijections/coupling.py` | Additive masked coupling (checkerboard / channel / custom mask), split coupling (channel/spatial, Jet-style), GIN coupling (zero-sum log-scale, bounded) |
 | `bijections/autoregressive.py` | Autoregressive layers with det = 1: MADE shifts (vectors), causal convolutions, causal transformer over tokens |
 | `bijections/reshape.py` | Squeeze (space-to-depth), Haar wavelet (orthonormal), Patchify |
@@ -43,6 +43,7 @@ See `src/cjd_flows/core.py`:
 | `scores.py` | Anomaly / OOD scores (NLL, latent norm, typicality, HDR p-value) and metrics (AUROC, AUPR, FPR@95) |
 | `conformal.py` | Split-conformal prediction regions as pre-images of latent Lp balls (marginal and PAC calibration, conformal p-values, exact log-volume, uniform sampling, residual variant) |
 | `conformal_cond.py` | Context-dependent super-level-set regions (arXiv:2605.06210): `MahalanobisFrontier` (`mu(x)`, lower-triangular `L(x)`), `QuantileNet`, volume-minimizing `fit_super_level_set`, exact `frontier_log_volume`, `SuperLevelSetRegion` (conformal calibration of `G/q`, membership, uniform sampling); vector data only |
+| `oneclass.py` | OneFlow minimal-volume one-class objective (Maziarka et al., TPAMI 2022): Bernstein quantile of latent norms, exact region log-volume, `minimal_volume_loss`, `fit_minimal_volume` (a wrapper around `fit(loss_fn=...)`), `refit_base` (ML refit of the radial base with `f` frozen) |
 | `evaluation.py` | `RadialFlowEvaluator`: latent norm-distribution and radiality diagnostics (KS, Wasserstein, PP/QQ/KDE, sign symmetry, simplex uniformity, HSIC, Rayleigh/Bingham Sobolev tests with effect sizes, spherical symmetry) for v1 and 0.9 flows (formerly `explib/eval.py`) |
 | `io.py` | `save` / `load` with the recorded builder configuration (`register_builder`), weights-only file format |
 | `export.py` | ONNX export wrappers (log_prob / sample / forward / inverse), `to_affine_network` |
@@ -68,3 +69,43 @@ removed in 1.0 (tag `archive/explib-final`).
   `k ≥ d`. LogNormal norms are always "shell" profiles (non-monotone). The
   Khinchine construction `R = C·U^{1/d}` gives monotone profiles for any
   law of `C`.
+
+## Training objectives other than maximum likelihood
+
+`fit(..., loss_fn=...)` replaces the likelihood by a custom objective while
+keeping EMA, clipping, the schedule, early stopping and the non-finite guard.
+A flow trained so that its likelihood is not fitted records it in
+`flow.objective` (`"mle"` by default; `"minimal_volume"` after
+`oneclass.fit_minimal_volume`). `io.save`/`io.load` persist the attribute.
+For such a flow `Flow.log_prob` emits `LikelihoodNotFittedWarning` once per
+instance, and absolute-likelihood reports (`train.evaluate_nll`,
+`radial.recalibration_report`, `TrainResult.bits_per_dim`) raise
+`ValueError` unless the caller passes `allow_unfitted_likelihood=True` or the
+base was refitted. `scores.anomaly_scores` computes only `latent_norm` by
+default for such a flow and refuses the base-dependent `nll`, `typicality`
+and `hdr` scores under the same conditions. A flow trained with explicit
+`p`/`center` is scored in that geometry with
+`anomaly_scores(..., p=p, center=center)` (and
+`ConformalRegion(..., p=p, center=center)`). Maximum-likelihood `fit`
+relabels a flow `"mle"` only if the restored weights contain at least one
+successful update. New reports of absolute
+likelihoods call `core.check_likelihood_fitted`; code that evaluates
+`base.log_prob` directly instead of `Flow.log_prob` calls
+`Flow._warn_if_likelihood_not_fitted`.
+
+`oneclass.refit_base(flow, x_heldout)` freezes `f` and fits the radial base's
+norm distribution (optionally its centre) by maximum likelihood on the
+latents; the objective becomes `"minimal_volume+refit_base"`. Limits of the
+refit:
+
+* It gives the best likelihood *given f*. With a fixed centre it cannot
+  change the ordering of points by `||f(x) - c||`; with `refit_center=True`
+  it only re-centres within the radial family.
+* The misalignment between data density and latent norm that the OneFlow
+  objective leaves stays: only the boundary of the `(1 - alpha)` region is
+  trained, its interior is unconstrained.
+* Maximum likelihood on a US flow trains `f` itself so that the density
+  aligns with the latent norm (Abu Zaid et al., arXiv:2510.09452, the
+  regularised Deep SVDD view). The gap between the refitted OneFlow NLL and
+  the MLE NLL on held-out data measures the cost of that misalignment.
+* No benchmark numbers are committed for this comparison; tests use toy data.
