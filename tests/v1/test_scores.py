@@ -83,7 +83,8 @@ def test_metrics_match_sklearn(seed, ties):
     if ties:
         s_in, s_out = s_in.round(), s_out.round()
     y = np.r_[np.zeros(300), np.ones(200)]
-    s = np.r_[s_in.numpy(), s_out.numpy()]
+    # float64: given float32, sklearn computes average precision in float32
+    s = np.r_[s_in.numpy(), s_out.numpy()].astype(np.float64)
     assert auroc(s_in, s_out) == pytest.approx(skm.roc_auc_score(y, s), abs=1e-10)
     assert aupr(s_in, s_out) == pytest.approx(skm.average_precision_score(y, s), abs=1e-10)
     fpr, tpr, _ = skm.roc_curve(y, s, drop_intermediate=False)
