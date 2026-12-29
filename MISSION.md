@@ -127,16 +127,22 @@ secrets.
   `CHANGELOG.md`.
 - `main` always equals the latest release. It only receives release merges
   from `develop`.
-- Releases are cut periodically (rolling, roughly weekly to monthly): on
-  `develop`, bump the version (`pyproject.toml`, `src/cjd_flows/__init__.py`,
-  `CITATION.cff`, including `date-released`), run `uv lock` (the lock file records the version), and
-  turn "Unreleased" into the new version section; open a
-  pull request `develop` -> `main`; after the merge, tag `vX.Y.Z` on `main`.
-  The tag publishes to PyPI, and the push to `main` deploys the docs.
-  Once PyPI has the new version, create the GitHub release from the tag with
-  the changelog section as notes and
-  `gh release create vX.Y.Z --discussion-category Announcements ...`, so the
-  release is also announced in Discussions. Zenodo archives every GitHub
-  release and mints a DOI for it.
+- Releases are cut periodically (rolling, roughly weekly to monthly) in three
+  steps (`.github/workflows/prepare-release.yml`, `release.yml`, `publish.yml`):
+  1. Start **Prepare release** (Actions, optional version and notes). A release
+     agent turns "Unreleased" into the new version section, checks README and
+     docs and writes the announcement `docs/announcements/vX.Y.Z.md`; fixed
+     steps set the version (`pyproject.toml`, `src/cjd_flows/__init__.py`,
+     `CITATION.cff` with `date-released`, `uv.lock`) and push
+     `release/vX.Y.Z`. Open the PR from the link in the run summary, review,
+     merge into `develop`.
+  2. The merge posts a link on that PR for the PR `develop` -> `main`, titled
+     "Release vX.Y.Z". Merging it creates a draft GitHub release `vX.Y.Z`
+     with the announcement and the changelog section as notes.
+  3. Publish the draft and tick "Create a discussion for this release" with
+     the category Announcements, so the notes are posted there (a draft
+     cannot carry the category itself). Publishing uploads to PyPI (approve the `pypi`
+     environment) and Zenodo archives the release and mints a DOI. The push
+     to `main` deploys the docs.
 - Semantic versioning: new features bump the minor version, fixes only the
   patch version.
