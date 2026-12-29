@@ -538,6 +538,10 @@ def _bh_unit(m: int, alpha: float, n_above: Optional[int], lam: Optional[Fractio
     return Fraction(alpha) * (1 - lam) / (1 + n_above)
 
 
+# far above the subnormal range (< 2.3e-308), where float products lose relative precision
+_EXACT_BELOW = 1e-290
+
+
 def _bh_count(p_sorted: Tensor, unit: Fraction, exact: Callable[[float], Fraction]) -> int:
     """Number ``k`` of BH rejections: the largest ``k`` with ``p_(k) ≤ k * unit``, decided exactly.
 
@@ -551,14 +555,23 @@ def _bh_count(p_sorted: Tensor, unit: Fraction, exact: Callable[[float], Fractio
         return 0
     ranks = torch.arange(1, m + 1, dtype=torch.float64, device=p_sorted.device)
     thr = ranks * float(unit)
-    tol = 1e-9 * thr  # far above the rounding error of thr and of the float p-values
+    # relative part: far above the rounding error of thr and of the float p-values;
+    # absolute part: where float(unit) or thr is subnormal or underflows to 0, the
+    # relative error is unbounded, so every comparison below _EXACT_BELOW is made
+    # exactly (review of #141)
+    tol = 1e-9 * thr + _EXACT_BELOW
     ok = p_sorted <= thr - tol
     maybe = (p_sorted > thr - tol) & (p_sorted <= thr + tol)
     if bool(maybe.any()):
         idx = torch.nonzero(maybe).flatten()
         vals, inv = torch.unique(p_sorted[idx], return_inverse=True)
-        # exact(v) <= r * unit  <=>  r >= ceil(exact(v) / unit)
-        need = torch.tensor([math.ceil(exact(float(v)) / unit) for v in vals.tolist()], device=idx.device)
+        # exact(v) <= r * unit  <=>  r >= ceil(exact(v) / unit); ranks are <= m, so the
+        # count is capped at m + 1 to fit int64 when unit is tiny (review of #141)
+        need = torch.tensor(
+            [min(math.ceil(exact(float(v)) / unit), m + 1) for v in vals.tolist()],
+            dtype=torch.int64,
+            device=idx.device,
+        )
         ok[idx] = (idx + 1) >= need[inv]
     if not bool(ok.any()):
         return 0
@@ -816,7 +829,9 @@ def conformal_outlier_test(
         method: ``"simes"`` or ``"dkwm"`` (only with ``delta``).
         k: Simes parameter (only with ``delta``), see :func:`ccv_sequence`.
         storey_lambda: Storey's ``λ``; must equal ``K / (n + 1)`` for an
-            integer ``1 ≤ K ≤ n`` (Theorem 3). Only with marginal p-values.
+            integer ``1 ≤ K ≤ n`` (Theorem 3), i.e. be exactly the float that
+            Python's ``K / (n + 1)`` gives (no tolerance). Only with marginal
+            p-values.
         context_cal: flow context for ``x_cal`` (``(c,)``, ``(1, c)`` or
             ``(n, c)``).
         context_test: flow context for ``x_test``.
@@ -848,8 +863,12 @@ def conformal_outlier_test(
         lam_f = float(storey_lambda)
         if not (math.isfinite(lam_f) and 0.0 < lam_f < 1.0):  # before round(): inf/nan would not convert
             raise ValueError(msg)
-        K = round(lam_f * (n + 1))
-        if not 1 <= K <= n or abs(lam_f * (n + 1) - K) > 1e-9 * (n + 1):
+        # on the grid means: the float equals the correctly rounded K / (n + 1)
+        # (what ``K / (n + 1)`` gives in Python). No tolerance: an off-grid value
+        # replaced by K / (n + 1) could move p-values across ``p > λ`` (review of #141).
+        K0 = round(lam_f * (n + 1))
+        K = next((c for c in (K0, K0 - 1, K0 + 1) if 1 <= c <= n and c / (n + 1) == lam_f), None)
+        if K is None:
             raise ValueError(msg)
     b = _extended_sequence(n, delta, method, k)
     n_ge, _ = _count_ge(s_cal, s)

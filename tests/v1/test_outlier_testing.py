@@ -96,6 +96,42 @@ def test_bh_does_not_reject_just_above_the_threshold():
             assert not bh_reject(torch.full((m,), above, dtype=torch.float64), alpha).any()
 
 
+def test_bh_exact_when_the_step_underflows():
+    # regression (review of #141): float(alpha / m) underflowed to 0, so the float
+    # comparison p <= 0 lost the second rejection although exact BH rejects both
+    tiny = 5e-324
+    assert bh_reject(torch.tensor([0.0, tiny], dtype=torch.float64), tiny).tolist() == [True, True]
+    gen = torch.Generator().manual_seed(3)
+    for alpha in (tiny, 3 * tiny, 1e-310, 2.2250738585072014e-308, 1e-300):
+        for m in (1, 2, 5, 17):
+            # p-values on and around the (subnormal) thresholds k * alpha / m
+            k = torch.randint(0, 2 * m, (m,), generator=gen).double()
+            p = (k * alpha / m).clamp(0.0, 1.0)
+            p = torch.where(torch.rand(m, generator=gen) < 0.3, torch.nextafter(p, torch.ones_like(p)), p)
+            assert bh_reject(p, alpha).tolist() == _bh_reference(p.tolist(), alpha), (alpha, m)
+
+
+def test_bh_exact_branch_far_above_a_subnormal_step():
+    # regression (internal review of #141): p < 1e-290 always takes the exact branch;
+    # with a subnormal alpha, ceil(p / (alpha / m)) exceeded int64 and torch raised
+    tiny = 5e-324
+    cases = [
+        ([1e-295], tiny),
+        ([1e-291], 1e-310),
+        ([1e-291], 1e-300),
+        ([0.0, 1e-295, 1e-291, 0.5], tiny),
+        ([0.0, tiny, 1e-300, 1e-292], 1e-310),
+        ([1e-300] * 7 + [tiny], 2.2250738585072014e-308),
+    ]
+    for p, alpha in cases:
+        for lam in (None, 0.5):
+            pt = torch.tensor(p, dtype=torch.float64)
+            assert bh_reject(pt, alpha, lam).tolist() == _bh_reference(p, alpha, lam), (p, alpha, lam)
+    # float32 input with a subnormal alpha (only 0.0 is below the exact band)
+    pt = torch.tensor([0.0, 1e-40, 1e-30], dtype=torch.float32)
+    assert bh_reject(pt, tiny).tolist() == _bh_reference(pt.double().tolist(), tiny)
+
+
 def test_bh_exact_on_grid_ties_matches_rational_reference():
     for alpha in (0.01, 0.05, 0.1, 0.15, 0.2, 0.3):
         for n in range(5, 120, 7):
@@ -478,6 +514,28 @@ def test_outlier_test_validation():
     with pytest.raises(ValueError, match="delta"):
         conformal_outlier_test(flow, x, x, method="dkwm")
     conformal_outlier_test(flow, x, x, storey_lambda=0.5)  # 50 / 100 is on the grid
+
+
+def test_storey_lambda_just_off_the_grid_raises():
+    # regression (review of #141): a 1e-9 tolerance accepted 0.4999999995 as 50 / 100;
+    # with all p-values 0.5 that turns "no rejection" into "reject everything"
+    flow = Flow(Identity(), StandardNormal((1,))).double()
+    x_cal = torch.arange(1.0, 100.0, dtype=torch.float64).reshape(-1, 1)  # n = 99
+    x_test = torch.full((100, 1), 50.5, dtype=torch.float64)  # p = 50 / 100 = 0.5
+    for lam in (0.4999999995, math.nextafter(0.5, 0.0), math.nextafter(0.5, 1.0)):
+        with pytest.raises(ValueError, match="K / \\(n \\+ 1\\)"):
+            conformal_outlier_test(flow, x_cal, x_test, alpha=0.1, storey_lambda=lam)
+    # the two values really give different answers: off-grid λ taken literally
+    # rejects nothing (every p = 0.5 > λ), the grid value 0.5 rejects everything
+    pv = torch.full((100,), 0.5, dtype=torch.float64)
+    assert not bh_reject(pv, 0.1, storey_lambda=0.4999999995).any()
+    res = conformal_outlier_test(flow, x_cal, x_test, alpha=0.1, storey_lambda=0.5)
+    assert res.n_rejected == 100
+    # every grid value K / (n + 1) as computed in Python is still accepted
+    for n in (1, 2, 6, 9, 10, 99):
+        x_c = torch.arange(1.0, n + 1.0, dtype=torch.float64).reshape(-1, 1)
+        for K in range(1, n + 1):
+            conformal_outlier_test(flow, x_c, x_c[:2], alpha=0.1, storey_lambda=K / (n + 1))
 
 
 def test_storey_lambda_on_grid_matches_reference():
