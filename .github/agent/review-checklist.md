@@ -41,12 +41,16 @@ mistake, with the PR number, and keep each item short and checkable.
   dtype=float64)`), not via the default float32, and do not route internal
   computations through public methods that cast to the module's dtype. (#160)
 - **Derivatives of iterative methods.** Values can converge before their
-  derivatives do. An iteration with early stopping (fixed-point, Jacobi,
-  Newton) gives wrong gradients if it stops early while autograd or
-  forward-mode AD (`torch.func`, dual tensors) tracks it: run the full,
-  exact number of steps then, or use the exact sequential path. Test reverse-
-  and forward-mode derivatives against the exact method, including inputs
-  where the values converge after one step. (#159)
+  derivatives do. An iteration with early stopping gives wrong gradients if
+  it stops early while autograd or forward-mode AD (`torch.func`, dual
+  tensors) tracks it. For iterations that are exact after a finite number of
+  steps (e.g. Jacobi on a causal/triangular system, #159), run all those
+  steps under AD or use the exact sequential path. For general solvers
+  (fixed-point, Newton) with no finite exact count, use implicit
+  differentiation or a convergence test on the derivatives as well, and
+  document the accuracy. Test reverse- and forward-mode derivatives against
+  an exact reference, including inputs where the values converge after one
+  step. (#159)
 - **Ordering claims.** Monotonicity or a strict ranking ("larger radius,
   lower score") is tested on a dense grid, with multimodal and widely
   separated mixtures, and across the switch points of piecewise formulas,
@@ -132,10 +136,12 @@ mistake, with the PR number, and keep each item short and checkable.
   build exact cases or use explicit tolerances well above the residual, and
   make sure the result does not depend on the thread count or BLAS build.
   The sandbox and CI machines differ. (#159)
-- **Valid references.** A reference value in a test (mpmath, closed form,
-  sklearn) is checked to be finite and computed in a way that keeps the
-  precision it needs (`expm1`, enough digits); a reference that becomes
-  `inf` or `nan` makes the comparison pass for any result. (#160, #162)
+- **Valid references.** Where a test expects a finite value, check that the
+  reference (mpmath, closed form, sklearn) is finite and computed with the
+  precision it needs (`expm1`, enough digits): a reference that becomes
+  `inf` or `nan` can make a relative-error check pass for a wrong result.
+  Test intentional non-finite results (`-inf` for `log1mexp(0)`, NaN for a NaN
+  input) with explicit checks instead. (#160, #162)
 
 ## Security and process
 
